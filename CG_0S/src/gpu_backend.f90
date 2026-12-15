@@ -7,8 +7,7 @@ module gpu_backend
 !    by PrecomputeMatrices_L_C instead of PrecomputeMatrices_L_A;
 !  * H, S and the gradient slabs Dk, Dl are complex. CUDA Fortran has no complex
 !    atomicAdd, so every complex accumulator is held as separate real and
-!    imaginary shared slots. Complex addition is componentwise, so the
-!    deterministic path (ECG_DETERM=1) still sums in exactly the CPU order;
+!    imaginary shared slots;
 !  * the gradient slabs are 2*Glob_npt = 4*Glob_np complex numbers per function;
 !  * the generalized eigenproblem is complex Hermitian: cusolverDnZhegvdx replaces
 !    cusolverDnDsygvdx (gpu_zhegvx replaces gpu_dsygvx).
@@ -37,8 +36,6 @@ module gpu_backend
   logical, save :: use_eig   = .false.   !ECG_GPU_EIG=1
   integer, save :: batch_cap = 16384     !ECG_GPU_BATCH: max pairs per GPU call
   logical, save :: ctx_ready = .false.   !device context successfully initialised
-  logical, save :: use_determ = .false.  !ECG_DETERM=1: deterministic term reduction
-                                         !(ordered, CPU-matching) instead of atomicAdd
 
   type(cusolverDnHandle), save :: eig_hdl
   logical, save :: eig_created = .false.
@@ -156,11 +153,8 @@ contains
         read(val,*,iostat=ios) tmp
         if ((ios==0).and.(tmp>0)) batch_cap = tmp
       endif
-      call get_environment_variable('ECG_DETERM', val, status=ios)
-      use_determ = (ios==0).and.(val(1:1)=='1')
       write(*,'(1x,a)')             '---------------- GPU backend ----------------'
-      write(*,'(1x,a,l1,a,i0,a,l1)')'  ME on GPU=',use_me, &
-                                    '   batch=',batch_cap,'   determ=',use_determ
+      write(*,'(1x,a,l1,a,i0)')     '  ME on GPU=',use_me,'   batch=',batch_cap
       if (.not.use_me) write(*,'(1x,a)') '  (GPU disabled: matrix elements run on CPU)'
       write(*,'(1x,a,l1)')          '  eig on GPU=',use_eig
       write(*,'(1x,a)')             '---------------------------------------------'
@@ -168,7 +162,6 @@ contains
     call MPI_BCAST(use_eig,    1, MPI_LOGICAL, 0, MPI_COMM_WORLD, Glob_MPIErrCode)
     call MPI_BCAST(use_me,     1, MPI_LOGICAL, 0, MPI_COMM_WORLD, Glob_MPIErrCode)
     call MPI_BCAST(batch_cap,  1, MPI_INTEGER, 0, MPI_COMM_WORLD, Glob_MPIErrCode)
-    call MPI_BCAST(use_determ, 1, MPI_LOGICAL, 0, MPI_COMM_WORLD, Glob_MPIErrCode)
     if (.not.use_me) return
 
     !Bring up the device context on every rank, then agree COLLECTIVELY: if ANY
@@ -361,17 +354,16 @@ contains
   !terms. Each thread calls the shared MatrixElementsHS_CG_0S (no gradients).
   attributes(global) subroutine me_energy_kernel(Lm, Cm, Kmax, &
       k_list, l_list, YHYMatr, YHYCoeff, nterms, n, nprocs, procid, &
-      determ, Hout, Sout)
-    integer, value   :: Kmax, nterms, n, nprocs, procid, determ
+      Hout, Sout)
+    integer, value   :: Kmax, nterms, n, nprocs, procid
     real(wp)         :: Lm(n,n,Kmax)
     complex(wp)      :: Cm(n,n,Kmax)
     integer          :: k_list(*), l_list(*)
     real(wp)         :: YHYMatr(*), YHYCoeff(*)
     complex(wp)      :: Hout(*), Sout(*)
     real(wp), shared :: sh_Hr, sh_Hi, sh_Sr, sh_Si
-    real(wp), shared :: shm(*)                !dynamic: 4*nterms, deterministic term buffer
     integer     :: pair_idx, j, qbase, k0, l0, istat
-    real(wp)    :: coeff, hr, hi, sr, si
+    real(wp)    :: coeff
     complex(wp) :: Hkl, Skl
     complex(wp) :: dDk(NG_MAX), dDl(NG_MAX)           !unused energy-path gradient outputs
 
@@ -380,62 +372,27 @@ contains
     k0    = k_list(pair_idx)                 !pair-only: hoist out of the term loop
     l0    = l_list(pair_idx)
 
-    if (determ /= 0) then
-      !DETERMINISTIC: each term's contribution goes to shm (non-owned -> 0.0,
-      !exact), then thread 1 sums them IN ORDER, matching the CPU term loop.
-      !shm layout: [Re H | Im H | Re S | Im S], nterms each.
-      do j = threadIdx%x, nterms, blockDim%x
-        if (mod(qbase+j, nprocs) == procid) then
-          call MatrixElementsHS_CG_0S(Lm(1,1,k0), Lm(1,1,l0), &
-                              Cm(1,1,k0), Cm(1,1,l0), &
-                              YHYMatr((j-1)*n*n+1), &
-                              Hkl, Skl, dDk, dDl, .false., .false.)
-          coeff = YHYCoeff(j)
-          shm(j)          = coeff*real(Hkl,wp)
-          shm(nterms+j)   = coeff*aimag(Hkl)
-          shm(2*nterms+j) = coeff*real(Skl,wp)
-          shm(3*nterms+j) = coeff*aimag(Skl)
-        else
-          shm(j)          = 0.0_wp
-          shm(nterms+j)   = 0.0_wp
-          shm(2*nterms+j) = 0.0_wp
-          shm(3*nterms+j) = 0.0_wp
-        endif
-      enddo
-      call syncthreads()
-      if (threadIdx%x==1) then
-        hr=0.0_wp; hi=0.0_wp; sr=0.0_wp; si=0.0_wp
-        do j=1,nterms
-          hr = hr + shm(j)
-          hi = hi + shm(nterms+j)
-          sr = sr + shm(2*nterms+j)
-          si = si + shm(3*nterms+j)
-        enddo
-        Hout(pair_idx)=cmplx(hr,hi,wp); Sout(pair_idx)=cmplx(sr,si,wp)
+    !Shared-memory atomicAdd reduction: the order of the additions varies from run to run.
+    if (threadIdx%x==1) then
+      sh_Hr=0.0_wp; sh_Hi=0.0_wp; sh_Sr=0.0_wp; sh_Si=0.0_wp
+    endif
+    call syncthreads()
+    do j = threadIdx%x, nterms, blockDim%x   !STRIDED: block size independent of nterms
+      if (mod(qbase+j, nprocs) == procid) then
+        call MatrixElementsHS_CG_0S(Lm(1,1,k0), Lm(1,1,l0), &
+                            Cm(1,1,k0), Cm(1,1,l0), &
+                            YHYMatr((j-1)*n*n+1), &
+                            Hkl, Skl, dDk, dDl, .false., .false.)
+        coeff = YHYCoeff(j)
+        istat = atomicadd(sh_Hr, coeff*real(Hkl,wp))
+        istat = atomicadd(sh_Hi, coeff*aimag(Hkl))
+        istat = atomicadd(sh_Sr, coeff*real(Skl,wp))
+        istat = atomicadd(sh_Si, coeff*aimag(Skl))
       endif
-    else
-      !FAST (default): atomicAdd reduction -- non-deterministic term order.
-      if (threadIdx%x==1) then
-        sh_Hr=0.0_wp; sh_Hi=0.0_wp; sh_Sr=0.0_wp; sh_Si=0.0_wp
-      endif
-      call syncthreads()
-      do j = threadIdx%x, nterms, blockDim%x   !STRIDED: block size independent of nterms
-        if (mod(qbase+j, nprocs) == procid) then
-          call MatrixElementsHS_CG_0S(Lm(1,1,k0), Lm(1,1,l0), &
-                              Cm(1,1,k0), Cm(1,1,l0), &
-                              YHYMatr((j-1)*n*n+1), &
-                              Hkl, Skl, dDk, dDl, .false., .false.)
-          coeff = YHYCoeff(j)
-          istat = atomicadd(sh_Hr, coeff*real(Hkl,wp))
-          istat = atomicadd(sh_Hi, coeff*aimag(Hkl))
-          istat = atomicadd(sh_Sr, coeff*real(Skl,wp))
-          istat = atomicadd(sh_Si, coeff*aimag(Skl))
-        endif
-      enddo
-      call syncthreads()
-      if (threadIdx%x==1) then
-        Hout(pair_idx)=cmplx(sh_Hr,sh_Hi,wp); Sout(pair_idx)=cmplx(sh_Sr,sh_Si,wp)
-      endif
+    enddo
+    call syncthreads()
+    if (threadIdx%x==1) then
+      Hout(pair_idx)=cmplx(sh_Hr,sh_Hi,wp); Sout(pair_idx)=cmplx(sh_Sr,sh_Si,wp)
     endif
   end subroutine me_energy_kernel
 
@@ -447,17 +404,15 @@ contains
     integer,     intent(in) :: Kmax, npairs, nterms, n, nprocs, procid
     integer,     intent(in) :: k_list(npairs), l_list(npairs)
     complex(wp), intent(out):: Hout(npairs), Sout(npairs)
-    integer  :: blk, determ, shmem
+    integer  :: blk
 
     call cuda_check(cudaMemcpy(d_k, k_list, npairs), 'cuf_compute_matelem_batch: H2D k list')
     call cuda_check(cudaMemcpy(d_l, l_list, npairs), 'cuf_compute_matelem_batch: H2D l list')
 
     blk = min(nterms, CUF_BLK)
-    determ = 0; shmem = 0
-    if (use_determ) then; determ = 1; shmem = 4*nterms*8; endif   !4*nterms real*8 dynamic shared
-    call me_energy_kernel<<<npairs, blk, shmem>>>(d_Lm, d_Cm, Kmax, d_k, d_l, &
+    call me_energy_kernel<<<npairs, blk>>>(d_Lm, d_Cm, Kmax, d_k, d_l, &
         d_YHY, d_coeff, nterms, n, nprocs, procid, &
-        determ, d_H, d_S)
+        d_H, d_S)
     call cuda_check(cudaGetLastError(),      'cuf_compute_matelem_batch: energy kernel launch')
     call cuda_check(cudaDeviceSynchronize(), 'cuf_compute_matelem_batch: energy kernel execution')
 

@@ -793,29 +793,43 @@ contains
     integer, intent(in)   :: np, Nmax
     real(wp),intent(in)   :: NonlinParam(np,Nmax)
     real(wp),intent(out)  :: Lk(nn,nn,Nmax), Ak(nn,nn,Nmax)
-    integer  :: f,i,j,k,indx
-    real(wp) :: temp1
+    integer  :: f
     do f=1,Nmax
-      indx=0
-      do i=1,nn
-        do j=i,nn
-          indx=indx+1
-          Lk(i,j,f)=ZERO
-          Lk(j,i,f)=NonlinParam(indx,f)
-        enddo
-      enddo
-      do i=1,nn
-        do j=i,nn
-          temp1=ZERO
-          do k=1,i
-            temp1=temp1+Lk(i,k,f)*Lk(j,k,f)
-          enddo
-          Ak(i,j,f)=temp1
-          Ak(j,i,f)=temp1
-        enddo
-      enddo
+      call PrecomputeFunction_L_A(NonlinParam(1,f), Lk(1,1,f), Ak(1,1,f))
     enddo
   end subroutine PrecomputeMatrices_L_A
+
+#ifdef USE_CUDA
+  attributes(host,device) &
+#endif
+  subroutine PrecomputeFunction_L_A(Param, L, A)
+!Lk and Ak=Lk*Lk' of ONE basis function from its Glob_np nonlinear parameters
+!(vech of Lk). PrecomputeMatrices_L_A calls it for each function; CUDA builds
+!also call it on the device, so both build the same matrices.
+    integer,parameter     :: nn=Glob_n
+    real(wp),intent(in)   :: Param(Glob_np)
+    real(wp),intent(out)  :: L(nn,nn), A(nn,nn)
+    integer  :: i,j,k,indx
+    real(wp) :: temp1
+    indx=0
+    do i=1,nn
+      do j=i,nn
+        indx=indx+1
+        L(i,j)=ZERO
+        L(j,i)=Param(indx)
+      enddo
+    enddo
+    do i=1,nn
+      do j=i,nn
+        temp1=ZERO
+        do k=1,i
+          temp1=temp1+L(i,k)*L(j,k)
+        enddo
+        A(i,j)=temp1
+        A(j,i)=temp1
+      enddo
+    enddo
+  end subroutine PrecomputeFunction_L_A
 
   subroutine MatrixElementsAll_RG_2D(m_k, mm_k, m_l, mm_l, Lk, Ll, Ak, Al, Pbra, Pket, &
                                           Hkl, Skl, Tkl, Trelkl, Vkl, rm2kl, rmkl, rkl, r2kl, deltarkl, drach_deltarkl, &

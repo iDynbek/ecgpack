@@ -29,10 +29,9 @@ module gpu_backend
   logical, save :: use_eig   = .false.   !ECG_GPU_EIG=1
   logical, save :: use_la    = .false.   !ECG_GPU_LA=1: method-I eigensolve (GSEPIIS) on the GPU
   logical, save :: la_check  = .false.   !ECG_GPU_LA_CHECK=1: verify the mirror and shadow the host solve
+  logical, save :: la_cublas = .false.   !ECG_GPU_LA_CUBLAS=1: cuBLAS symv/trsv, row-by-row LDLTF
   integer, save :: batch_cap = 16384     !ECG_GPU_BATCH: max pairs per GPU call
   logical, save :: ctx_ready = .false.   !device context successfully initialised
-  logical, save :: use_determ = .false.  !ECG_DETERM=1: deterministic term reduction
-                                         !(ordered, CPU-matching) instead of atomicAdd
 
   type(cusolverDnHandle), save :: eig_hdl
   logical, save :: eig_created = .false.
@@ -92,6 +91,17 @@ module gpu_backend
   integer,  device, allocatable, save :: la_err(:)
   real(wp), allocatable, save         :: la_hbuf(:)
   integer, parameter :: LA_RED = 256     !threads of the single-block reduction kernel (power of 2)
+  !method-I kernels (ECG_GPU_LA_CUBLAS unset)
+  integer, parameter :: LA_NB   = 64     !rows per block (trsv, blocked LDLTF), tile size (symv)
+  integer, parameter :: LA_SYCH = 16     !row tiles per symv work item
+  integer, parameter :: LA_XCH  = 4      !tiles of x staged per shared-memory refill (trsv)
+  integer, parameter :: LA_PB   = 1024   !threads of ii_post_kernel (power of 2)
+  integer, save :: la_ntq    = 0         !ceil(la_ld/LA_NB)
+  integer, save :: la_ivalid = 0         !rows whose diagonal-block inverses are current
+  integer, save :: la_epoch  = 0         !trsv launch counter (block-done flags hold it)
+  real(wp), device, allocatable, save :: la_sc(:), la_P(:,:), la_Q(:,:,:)
+  real(wp), device, allocatable, save :: la_Inv(:,:,:), la_InvT(:,:,:), la_Wb(:,:), la_Gb(:,:)
+  integer,  device, allocatable, save :: la_flags(:), la_cnt(:)
 
   integer, parameter :: NN  = Glob_AllowedNumOfPseudoParticles
   integer, parameter :: NNP = NN*(NN+1)/2   !max packed vech length; Dk/Dl are 2*np long (np=n(n+1)/2)
@@ -189,12 +199,12 @@ contains
         read(val,*,iostat=ios) tmp
         if ((ios==0).and.(tmp>0)) batch_cap = tmp
       endif
-      call get_environment_variable('ECG_DETERM', val, status=ios)
-      use_determ = (ios==0).and.(val(1:1)=='1')
       call get_environment_variable('ECG_GPU_LA', val, status=ios)
       use_la = (ios==0).and.(val(1:1)=='1')
       call get_environment_variable('ECG_GPU_LA_CHECK', val, status=ios)
       la_check = (ios==0).and.(val(1:1)=='1')
+      call get_environment_variable('ECG_GPU_LA_CUBLAS', val, status=ios)
+      la_cublas = (ios==0).and.(val(1:1)=='1')
       if (use_la.and.(Glob_NumOfProcs>1)) then
         !The host method-I routines take MPI-parallel branches at np>1; the GPU
         !solve is written for the single-rank case only.
@@ -203,19 +213,19 @@ contains
       endif
       if (.not.use_la) la_check = .false.
       write(*,'(1x,a)')             '---------------- GPU backend ----------------'
-      write(*,'(1x,a,l1,a,i0,a,l1)')'  ME on GPU=',use_me, &
-                                    '   batch=',batch_cap,'   determ=',use_determ
+      write(*,'(1x,a,l1,a,i0)')     '  ME on GPU=',use_me,'   batch=',batch_cap
       if (.not.use_me) write(*,'(1x,a)') '  (GPU disabled: matrix elements run on CPU)'
       write(*,'(1x,a,l1)')          '  eig on GPU=',use_eig
-      write(*,'(1x,a,l1,a,l1)')     '  method-I solve on GPU=',use_la,'   check=',la_check
+      write(*,'(1x,a,l1,a,l1,a,l1)') '  method-I solve on GPU=',use_la,'   check=',la_check, &
+                                    '   cublas=',la_cublas
       write(*,'(1x,a)')             '---------------------------------------------'
     endif
     call MPI_BCAST(use_eig,    1, MPI_LOGICAL, 0, MPI_COMM_WORLD, Glob_MPIErrCode)
     call MPI_BCAST(use_me,     1, MPI_LOGICAL, 0, MPI_COMM_WORLD, Glob_MPIErrCode)
     call MPI_BCAST(batch_cap,  1, MPI_INTEGER, 0, MPI_COMM_WORLD, Glob_MPIErrCode)
-    call MPI_BCAST(use_determ, 1, MPI_LOGICAL, 0, MPI_COMM_WORLD, Glob_MPIErrCode)
     call MPI_BCAST(use_la,     1, MPI_LOGICAL, 0, MPI_COMM_WORLD, Glob_MPIErrCode)
     call MPI_BCAST(la_check,   1, MPI_LOGICAL, 0, MPI_COMM_WORLD, Glob_MPIErrCode)
+    call MPI_BCAST(la_cublas,  1, MPI_LOGICAL, 0, MPI_COMM_WORLD, Glob_MPIErrCode)
     if (.not.(use_me.or.use_la)) return
 
     !Bring up the device context on every rank, then agree COLLECTIVELY: if ANY
@@ -426,71 +436,47 @@ contains
   !terms. Each thread calls the shared MatrixElements (grad=false) for its terms.
   attributes(global) subroutine me_energy_kernel(Lm, Am, im, np, Kmax, &
       k_list, l_list, YHYMatr, YHYCoeff, nterms, n, nprocs, procid, &
-      determ, Hout, Sout)
-    integer, value   :: np, Kmax, nterms, n, nprocs, procid, determ
+      Hout, Sout)
+    integer, value   :: np, Kmax, nterms, n, nprocs, procid
     real(wp)         :: Lm(n,n,Kmax), Am(n,n,Kmax)
     integer          :: im(*), k_list(*), l_list(*)
     real(wp)         :: YHYMatr(*), YHYCoeff(*)
     real(wp)         :: Hout(*), Sout(*)
     real(wp), shared :: sh_H, sh_S
-    real(wp), shared :: shm(*)                !dynamic: 2*nterms, deterministic term buffer
     integer  :: pair_idx, j, qbase, k0, l0, istat
-    real(wp) :: Hkl, Skl, coeff, hsum, ssum
+    real(wp) :: Hkl, Skl, coeff
     real(wp) :: dDk(2*NNP), dDl(2*NNP)   !unused energy-path gradient outputs
+    real(wp) :: accH, accS               !this thread's partial sums
 
     pair_idx = blockIdx%x
     qbase = (pair_idx-1)*nterms - 1          !matches Fortran q=(i-1)*nterms-1
     k0    = k_list(pair_idx)                 !pair-only: hoist out of the term loop
     l0    = l_list(pair_idx)
 
-    if (determ /= 0) then
-      !DETERMINISTIC: write each term's contribution to shm(j) (non-owned -> 0.0, exact),
-      !then thread 1 sums shm(1..nterms) IN ORDER -- bit-identical to the CPU term loop,
-      !so the result is reproducible run-to-run and matches the CPU sum order.
-      do j = threadIdx%x, nterms, blockDim%x
-        if (mod(qbase+j, nprocs) == procid) then
-          call MatrixElementsHS_RG_1P(im(k0), im(l0), Lm(1,1,k0), Lm(1,1,l0), &
-                              Am(1,1,k0), Am(1,1,l0), &
-                              YHYMatr((j-1)*n*n+1), &
-                              Hkl, Skl, dDk, dDl, .false., .false.)
-          coeff = YHYCoeff(j)
-          shm(j)        = coeff*Hkl
-          shm(nterms+j) = coeff*Skl
-        else
-          shm(j)        = 0.0_wp
-          shm(nterms+j) = 0.0_wp
-        endif
-      enddo
-      call syncthreads()
-      if (threadIdx%x==1) then
-        hsum=0.0_wp; ssum=0.0_wp
-        do j=1,nterms
-          hsum = hsum + shm(j)
-          ssum = ssum + shm(nterms+j)
-        enddo
-        Hout(pair_idx)=hsum; Sout(pair_idx)=ssum
+    !Shared-memory atomicAdd reduction: the order of the additions varies from run to run.
+    if (threadIdx%x==1) then
+      sh_H=0.0_wp; sh_S=0.0_wp
+    endif
+    call syncthreads()
+    !Each thread sums its own terms and does ONE shared atomic per value at the end:
+    !per-term atomics had all 32 lanes of a warp collide on one address.
+    accH = 0.0_wp; accS = 0.0_wp
+    do j = threadIdx%x, nterms, blockDim%x   !STRIDED: block size independent of nterms
+      if (mod(qbase+j, nprocs) == procid) then
+        call MatrixElementsHS_RG_1P(im(k0), im(l0), Lm(1,1,k0), Lm(1,1,l0), &
+                            Am(1,1,k0), Am(1,1,l0), &
+                            YHYMatr((j-1)*n*n+1), &
+                            Hkl, Skl, dDk, dDl, .false., .false.)
+        coeff = YHYCoeff(j)
+        accH = accH + coeff*Hkl
+        accS = accS + coeff*Skl
       endif
-    else
-      !FAST (default): atomicAdd reduction -- non-deterministic term order.
-      if (threadIdx%x==1) then
-        sh_H=0.0_wp; sh_S=0.0_wp
-      endif
-      call syncthreads()
-      do j = threadIdx%x, nterms, blockDim%x   !STRIDED: block size independent of nterms
-        if (mod(qbase+j, nprocs) == procid) then
-          call MatrixElementsHS_RG_1P(im(k0), im(l0), Lm(1,1,k0), Lm(1,1,l0), &
-                              Am(1,1,k0), Am(1,1,l0), &
-                              YHYMatr((j-1)*n*n+1), &
-                              Hkl, Skl, dDk, dDl, .false., .false.)
-          coeff = YHYCoeff(j)
-          istat = atomicadd(sh_H, coeff*Hkl)
-          istat = atomicadd(sh_S, coeff*Skl)
-        endif
-      enddo
-      call syncthreads()
-      if (threadIdx%x==1) then
-        Hout(pair_idx)=sh_H; Sout(pair_idx)=sh_S
-      endif
+    enddo
+    istat = atomicadd(sh_H, accH)
+    istat = atomicadd(sh_S, accS)
+    call syncthreads()
+    if (threadIdx%x==1) then
+      Hout(pair_idx)=sh_H; Sout(pair_idx)=sh_S
     endif
   end subroutine me_energy_kernel
 
@@ -502,17 +488,15 @@ contains
     integer,  intent(in) :: Kmax, npairs, nterms, n, np, nprocs, procid
     integer,  intent(in) :: k_list(npairs), l_list(npairs)
     real(wp), intent(out):: Hout(npairs), Sout(npairs)
-    integer  :: blk, determ, shmem
+    integer  :: blk
 
     call cuda_check(cudaMemcpy(d_k, k_list, npairs), 'cuf_compute_matelem_batch: H2D k list')
     call cuda_check(cudaMemcpy(d_l, l_list, npairs), 'cuf_compute_matelem_batch: H2D l list')
 
     blk = min(nterms, CUF_BLK)
-    determ = 0; shmem = 0
-    if (use_determ) then; determ = 1; shmem = 2*nterms*8; endif   !2*nterms real*8 dynamic shared
-    call me_energy_kernel<<<npairs, blk, shmem>>>(d_Lm, d_Am, d_im, np, Kmax, d_k, d_l, &
+    call me_energy_kernel<<<npairs, blk>>>(d_Lm, d_Am, d_im, np, Kmax, d_k, d_l, &
         d_YHY, d_coeff, nterms, n, nprocs, procid, &
-        determ, d_H, d_S)
+        d_H, d_S)
     call cuda_check(cudaGetLastError(),      'cuf_compute_matelem_batch: energy kernel launch')
     call cuda_check(cudaDeviceSynchronize(), 'cuf_compute_matelem_batch: energy kernel execution')
 
@@ -535,6 +519,7 @@ contains
     real(wp), shared :: sh_Dk(2*NNP), sh_Dl(2*NNP)
     integer  :: pair_idx, j, qbase, k0, l0, istat, q, npt2, nthr
     real(wp) :: Hkl, Skl, coeff, Dk(2*NNP), Dl(2*NNP)
+    real(wp) :: accH, accS, accDk(2*NNP), accDl(2*NNP)   !this thread's partial sums
     logical  :: gl
 
     pair_idx = blockIdx%x
@@ -552,6 +537,13 @@ contains
     k0    = k_list(pair_idx)                !pair-only: hoist out of the term loop
     l0    = l_list(pair_idx)
     gl    = (grad_l_flag(pair_idx)==1)
+    !Each thread sums its own terms and does the shared atomics ONCE after its loop
+    !(2+2*npt2 per thread per pair instead of per term): per-term atomics had all
+    !32 lanes of a warp collide on one address.
+    accH = 0.0_wp; accS = 0.0_wp
+    do q=1,npt2
+      accDk(q) = 0.0_wp; accDl(q) = 0.0_wp
+    enddo
     do j = threadIdx%x, nterms, nthr        !STRIDED: block size independent of nterms
       if (mod(qbase+j, nprocs) == procid) then
         call MatrixElementsHS_RG_1P(im(k0), im(l0), Lm(1,1,k0), Lm(1,1,l0), &
@@ -559,13 +551,23 @@ contains
                             YHYMatr((j-1)*n*n+1), &
                             Hkl, Skl, Dk, Dl, .true., gl)
         coeff = YHYCoeff(j)
-        istat = atomicadd(sh_H, coeff*Hkl)
-        istat = atomicadd(sh_S, coeff*Skl)
+        accH = accH + coeff*Hkl
+        accS = accS + coeff*Skl
         do q=1,npt2
-          istat = atomicadd(sh_Dk(q), coeff*Dk(q))
-          if (gl) istat = atomicadd(sh_Dl(q), coeff*Dl(q))
+          accDk(q) = accDk(q) + coeff*Dk(q)
         enddo
+        if (gl) then
+          do q=1,npt2
+            accDl(q) = accDl(q) + coeff*Dl(q)
+          enddo
+        endif
       endif
+    enddo
+    istat = atomicadd(sh_H, accH)
+    istat = atomicadd(sh_S, accS)
+    do q=1,npt2
+      istat = atomicadd(sh_Dk(q), accDk(q))
+      if (gl) istat = atomicadd(sh_Dl(q), accDl(q))
     enddo
     call syncthreads()
 
@@ -659,7 +661,8 @@ contains
     if (allocated(la_M))    deallocate(la_M, la_B, la_L, la_invD, la_v, la_w, la_x, la_t, la_err)
     if (allocated(la_buf))  deallocate(la_buf)
     if (allocated(la_hbuf)) deallocate(la_hbuf)
-    la_ld=0; la_valid=0; la_bufcap=0
+    if (allocated(la_P))    deallocate(la_sc, la_P, la_Q, la_Inv, la_InvT, la_Wb, la_Gb, la_flags, la_cnt)
+    la_ld=0; la_valid=0; la_bufcap=0; la_ntq=0; la_ivalid=0
   end subroutine gpu_finalize
 
   subroutine gpu_dsygvx(jobz_vec, n, H, ldH, S, ldS, iwhich, eval, Z, info_out)
@@ -752,6 +755,15 @@ contains
       if (allocated(la_M)) deallocate(la_M, la_B, la_L, la_invD, la_v, la_w, la_x, la_t, la_err)
       allocate(la_M(ld,ld), la_B(ld,ld), la_L(ld,ld))
       allocate(la_invD(ld), la_v(ld), la_w(ld), la_x(ld), la_t(ld), la_err(1))
+      !kernel scratch: symv partial sums, diagonal-block inverses, LDLTF panels
+      if (allocated(la_P)) deallocate(la_sc, la_P, la_Q, la_Inv, la_InvT, la_Wb, la_Gb, la_flags, la_cnt)
+      la_ntq = (ld+LA_NB-1)/LA_NB
+      allocate(la_sc(8), la_P(ld, la_ntq), la_Q(LA_NB, la_ntq, (la_ntq+LA_SYCH-1)/LA_SYCH))
+      allocate(la_Inv(LA_NB, LA_NB, la_ntq), la_InvT(LA_NB, LA_NB, la_ntq))
+      allocate(la_Wb(ld, LA_NB), la_Gb(LA_NB, LA_NB), la_flags(la_ntq), la_cnt(1))
+      la_flags = 0
+      la_cnt = 0
+      la_ivalid = 0
       la_ld = ld
       la_valid = 0
     endif
@@ -841,6 +853,505 @@ contains
     if (i <= n) x(i) = x(i)*d(i)
   end subroutine vmul_kernel
 
+  ! --------------------------------------------------------------------------
+  !  Method-I kernels (default; ECG_GPU_LA_CUBLAS=1 selects the cuBLAS path)
+  !  One sweep over a K x K triangle is the unit of cost: cuBLAS dsymv/dtrsv
+  !  stream it at ~1/3 of HBM bandwidth (H100: ~1.1 of 3.1 TB/s). These read
+  !  each element once at 1.4-2.3 TB/s, and the first factorization of a step
+  !  (k=1) runs blocked (BLAS-3) instead of one dtrsv per row.
+  ! --------------------------------------------------------------------------
+
+  attributes(global) subroutine ii_post_kernel(n, x, v, t, sc)
+  !One block: the vector tail of one inverse iteration, in the same steps and per-element
+  !operation order as the cuBLAS sequence it replaces (only the reductions differ):
+  !  t1 = |x(imax)| (imax = first index of max |x|, cuBLAS idamax rule); x = x*(1/t1)
+  !  tc = (x.v)/(v.v); t = x + (-tc)*v; NormOfDiff = ||t||_2 / sqrt(x.x)
+  !sc(1)=t1, sc(2)=NormOfDiff, sc(3)=tc, sc(4)=||t||, sc(5)=x.x
+    integer, value :: n
+    real(wp) :: x(*), v(*), t(*), sc(*)
+    real(wp), shared :: rv(LA_PB), rw(LA_PB)
+    integer,  shared :: ri(LA_PB)
+    real(wp), shared :: s_t1, s_tc
+    integer  :: tid, i, h, bi
+    real(wp) :: bv, ax, sa, sb, c, inv
+    tid = threadIdx%x
+    bv = -1.0_wp; bi = n+1
+    do i = tid, n, LA_PB
+      ax = abs(x(i))
+      if (ax > bv) then
+        bv = ax; bi = i
+      endif
+    enddo
+    rv(tid) = bv; ri(tid) = bi
+    call syncthreads()
+    h = LA_PB/2
+    do while (h >= 1)
+      if (tid <= h) then
+        if ((rv(tid+h) > rv(tid)) .or. ((rv(tid+h) == rv(tid)) .and. (ri(tid+h) < ri(tid)))) then
+          rv(tid) = rv(tid+h); ri(tid) = ri(tid+h)
+        endif
+      endif
+      call syncthreads()
+      h = h/2
+    enddo
+    if (tid == 1) s_t1 = abs(x(ri(1)))
+    call syncthreads()
+    inv = 1.0_wp/s_t1
+    sa = 0.0_wp; sb = 0.0_wp
+    do i = tid, n, LA_PB
+      c = x(i)*inv
+      x(i) = c
+      sa = sa + c*v(i)
+      sb = sb + v(i)*v(i)
+    enddo
+    rv(tid) = sa; rw(tid) = sb
+    call syncthreads()
+    h = LA_PB/2
+    do while (h >= 1)
+      if (tid <= h) then
+        rv(tid) = rv(tid) + rv(tid+h)
+        rw(tid) = rw(tid) + rw(tid+h)
+      endif
+      call syncthreads()
+      h = h/2
+    enddo
+    if (tid == 1) s_tc = rv(1)/rw(1)
+    call syncthreads()
+    sa = 0.0_wp; sb = 0.0_wp
+    do i = tid, n, LA_PB
+      c = x(i) + (-s_tc)*v(i)
+      t(i) = c
+      sa = sa + c*c
+      sb = sb + x(i)*x(i)
+    enddo
+    call syncthreads()
+    rv(tid) = sa; rw(tid) = sb
+    call syncthreads()
+    h = LA_PB/2
+    do while (h >= 1)
+      if (tid <= h) then
+        rv(tid) = rv(tid) + rv(tid+h)
+        rw(tid) = rw(tid) + rw(tid+h)
+      endif
+      call syncthreads()
+      h = h/2
+    enddo
+    if (tid == 1) then
+      sc(1) = s_t1
+      sc(2) = sqrt(rv(1))/sqrt(rw(1))
+      sc(3) = s_tc
+      sc(4) = sqrt(rv(1))
+      sc(5) = rw(1)
+    endif
+  end subroutine ii_post_kernel
+
+  attributes(global) subroutine bsymv_kernel(A, ld, n, v, P, ldp, Q, ntq)
+  !y = A*v, A symmetric, lower triangle stored. Block (cb, ch): column panel cb (64 columns),
+  !row tiles cb+ch*LA_SYCH .. +LA_SYCH-1. Each tile is read once: its row part goes to P(i,cb+1)
+  !(one value per row and panel), its column part is summed over the work item into
+  !Q(:,cb+1,ch+1). bsymv_reduce adds them in a fixed order. 256 threads: row tx of the tile,
+  !columns ty, ty+4, ..., ty+60.
+    integer, value :: ld, n, ldp, ntq
+    real(wp) :: A(ld,*), v(*), P(ldp,*), Q(LA_NB,ntq,*)
+    real(wp), shared :: s_p(LA_NB,4)
+    real(wp), shared :: s_c(LA_NB,LA_NB)
+    integer  :: tid, tx, ty, nt, cb, ch, rb, rblo, rbhi, mm, jj, i
+    real(wp) :: ta(16), vc(16), ca(16), vr, racc, sacc
+    tid = threadIdx%x
+    tx = mod(tid-1, LA_NB) + 1
+    ty = (tid-1)/LA_NB + 1
+    nt = (n+LA_NB-1)/LA_NB
+    cb = blockIdx%x - 1
+    ch = blockIdx%y - 1
+    rblo = cb + ch*LA_SYCH
+    if (rblo > nt-1) return
+    rbhi = min(rblo+LA_SYCH-1, nt-1)
+    do mm = 1, 16
+      jj = cb*LA_NB + ty + 4*(mm-1)
+      vc(mm) = 0.0_wp
+      if (jj <= n) vc(mm) = v(jj)
+      ca(mm) = 0.0_wp
+    enddo
+    do rb = rblo, rbhi
+      i = rb*LA_NB + tx
+      do mm = 1, 16
+        jj = cb*LA_NB + ty + 4*(mm-1)
+        ta(mm) = 0.0_wp
+        if ((i <= n) .and. (jj <= n)) then
+          if ((rb > cb) .or. (i >= jj)) ta(mm) = A(i, jj)
+        endif
+      enddo
+      vr = 0.0_wp
+      if (i <= n) vr = v(i)
+      racc = 0.0_wp
+      do mm = 1, 16
+        jj = cb*LA_NB + ty + 4*(mm-1)
+        racc = racc + ta(mm)*vc(mm)
+        if ((rb > cb) .or. (i > jj)) ca(mm) = ca(mm) + ta(mm)*vr
+      enddo
+      s_p(tx, ty) = racc
+      call syncthreads()
+      if ((ty == 1) .and. (i <= n)) P(i, cb+1) = ((s_p(tx,1) + s_p(tx,2)) + s_p(tx,3)) + s_p(tx,4)
+      call syncthreads()
+    enddo
+    do mm = 1, 16
+      s_c(tx, ty+4*(mm-1)) = ca(mm)
+    enddo
+    call syncthreads()
+    if (tid <= LA_NB) then
+      sacc = 0.0_wp
+      do i = 1, LA_NB
+        sacc = sacc + s_c(i, tid)
+      enddo
+      Q(tid, cb+1, ch+1) = sacc
+    endif
+  end subroutine bsymv_kernel
+
+  attributes(global) subroutine bsymv_reduce(n, P, ldp, Q, ntq, y)
+  !y(i) = sum over panels cb <= tile(i) of P(i,cb) + sum over work items of tile(i)'s own panel
+    integer, value :: n, ldp, ntq
+    real(wp) :: P(ldp,*), Q(LA_NB,ntq,*), y(*)
+    integer  :: i, rb, tl, nt, cb, ch
+    real(wp) :: sacc
+    i = (blockIdx%x-1)*blockDim%x + threadIdx%x
+    if (i > n) return
+    nt = (n+LA_NB-1)/LA_NB
+    rb = (i-1)/LA_NB
+    tl = i - rb*LA_NB
+    sacc = 0.0_wp
+    do cb = 0, rb
+      sacc = sacc + P(i, cb+1)
+    enddo
+    do ch = 0, (nt-1-rb)/LA_SYCH
+      sacc = sacc + Q(tl, rb+1, ch+1)
+    enddo
+    y(i) = sacc
+  end subroutine bsymv_reduce
+
+  subroutine la_symv(A, lda, n, v, y)
+    integer, intent(in) :: lda, n
+    real(wp), device :: A(lda,*), v(*), y(*)
+    type(dim3) :: grid
+    integer :: nt
+    nt = (n+LA_NB-1)/LA_NB
+    grid = dim3(nt, (nt+LA_SYCH-1)/LA_SYCH, 1)
+    call bsymv_kernel<<<grid, 256>>>(A, lda, n, v, la_P, la_ld, la_Q, la_ntq)
+    call bsymv_reduce<<<(n+255)/256, 256>>>(n, la_P, la_ld, la_Q, la_ntq, y)
+  end subroutine la_symv
+
+  attributes(global) subroutine binv_kernel(L, ld, n, b0, Inv, InvT)
+  !Diagonal block b = b0+blockIdx-1 (0-based) of the unit lower factor (strict lower part of L):
+  !Inv(:,:,b+1) = its inverse, InvT = the transpose. Rows past n act as identity. 64 threads,
+  !thread t: column t by forward substitution of L x = e_t.
+    integer, value :: ld, n, b0
+    real(wp) :: L(ld,*), Inv(LA_NB,LA_NB,*), InvT(LA_NB,LA_NB,*)
+    real(wp), shared :: s_L(LA_NB,LA_NB)
+    real(wp) :: xl(LA_NB)
+    integer  :: b, i0, nr, t, j, r, q
+    real(wp) :: sacc
+    b = b0 + blockIdx%x - 1
+    i0 = b*LA_NB
+    nr = min(LA_NB, n-i0)
+    t = threadIdx%x
+    do j = 1, LA_NB
+      s_L(t, j) = 0.0_wp
+      if ((t > j) .and. (t <= nr)) s_L(t, j) = L(i0+t, i0+j)
+    enddo
+    call syncthreads()
+    do r = 1, LA_NB
+      xl(r) = 0.0_wp
+    enddo
+    xl(t) = 1.0_wp
+    do r = t+1, nr
+      sacc = 0.0_wp
+      do q = t, r-1
+        sacc = sacc + s_L(r,q)*xl(q)
+      enddo
+      xl(r) = -sacc
+    enddo
+    do r = 1, LA_NB
+      Inv(r, t, b+1)  = xl(r)
+      InvT(t, r, b+1) = xl(r)
+    enddo
+  end subroutine binv_kernel
+
+  subroutine la_inv_update(m)
+  !diagonal-block inverses valid for rows 1..m (rows past m of the last block: identity)
+    integer, intent(in) :: m
+    integer :: blo, bhi
+    if (la_ivalid >= m) return
+    blo = la_ivalid/LA_NB
+    bhi = (m-1)/LA_NB
+    call binv_kernel<<<bhi-blo+1, LA_NB>>>(la_L, la_ld, m, blo, la_Inv, la_InvT)
+    la_ivalid = m
+  end subroutine la_inv_update
+
+  attributes(global) subroutine btrsv_kernel(A, lda, m, x, Inv, upper, flags, cnt, epoch)
+  !Solve T*x = b in place for the m x m unit triangle T: upper=0 the strict lower part of A
+  !(forward), upper=1 the strict upper part (backward). One 64-row block per thread block;
+  !blocks take tickets in start order (so every block waited on is already running), stream
+  !their off-diagonal tiles (two in flight) and wait only when a tile's x is not final yet:
+  !flags(c+1)==epoch marks block c done, which implies all blocks it depended on are done.
+  !x of up to LA_XCH ready tiles is copied to shared memory with ONE volatile load per thread.
+  !The diagonal block is applied as its explicit inverse: Inv = la_Inv (lower) or la_InvT.
+    integer, value :: lda, m, upper, epoch
+    real(wp) :: A(lda,*), Inv(LA_NB,LA_NB,*)
+    real(wp), volatile :: x(*)
+    integer,  volatile :: flags(*)
+    integer :: cnt(*)
+    real(wp), shared :: s_p(LA_NB,4), s_r(LA_NB), s_x(LA_XCH*LA_NB)
+    integer,  shared :: s_fl(32), s_q, s_nready, s_go, s_xlo, s_xhi
+    integer  :: tid, tx, ty, nt, q, b, i0, nr, ndep, k, c, j0, jj, mm, kk, cc, l, nlead, col
+    integer  :: hi, idx, off
+    real(wp) :: acc, ta(16), tn(16), iv(16)
+    tid = threadIdx%x
+    tx = mod(tid-1, LA_NB) + 1
+    ty = (tid-1)/LA_NB + 1
+    nt = (m+LA_NB-1)/LA_NB
+    if (tid == 1) then
+      q = atomicadd(cnt(1), 1)
+      if (q == nt-1) cnt(1) = 0          !last ticket of this launch: reset for the next one
+      s_q = q
+      s_nready = 0
+      s_xlo = 1
+      s_xhi = 0
+    endif
+    call syncthreads()
+    q = s_q
+    if (upper == 0) then
+      b = q
+      ndep = b
+    else
+      b = nt-1-q
+      ndep = nt-1-b
+    endif
+    i0 = b*LA_NB
+    nr = min(LA_NB, m-i0)
+    do mm = 1, 16
+      iv(mm) = Inv(tx, ty+4*(mm-1), b+1)
+    enddo
+    acc = 0.0_wp
+    if (ndep > 0) then
+      if (upper == 0) then
+        c = 0
+      else
+        c = nt-1
+      endif
+      j0 = c*LA_NB
+      do mm = 1, 16
+        jj = j0 + ty + 4*(mm-1)
+        ta(mm) = 0.0_wp
+        if ((tx <= nr) .and. (jj <= m)) ta(mm) = A(i0+tx, jj)
+      enddo
+    endif
+    do k = 1, ndep
+      if (k < ndep) then                 !prefetch the next tile
+        if (upper == 0) then
+          cc = k
+        else
+          cc = nt-k-1
+        endif
+        do mm = 1, 16
+          jj = cc*LA_NB + ty + 4*(mm-1)
+          tn(mm) = 0.0_wp
+          if ((tx <= nr) .and. (jj <= m)) tn(mm) = A(i0+tx, jj)
+        enddo
+      endif
+      if (k > s_xhi) then
+        call syncthreads()
+        if (k > s_nready) then
+          do
+            if (tid <= 32) then
+              kk = k + tid - 1
+              s_fl(tid) = 0
+              if (kk <= ndep) then
+                if (upper == 0) then
+                  cc = kk-1
+                else
+                  cc = nt-kk
+                endif
+                if (flags(cc+1) == epoch) s_fl(tid) = 1
+              endif
+            endif
+            call syncthreads()
+            if (tid == 1) then
+              nlead = 0
+              do l = 1, 32
+                if (s_fl(l) == 0) exit
+                nlead = nlead + 1
+              enddo
+              s_go = nlead
+              if (nlead > 0) s_nready = k - 1 + nlead
+            endif
+            call syncthreads()
+            if (s_go > 0) exit
+          enddo
+        endif
+        call threadfence()
+        hi = min(k+LA_XCH-1, s_nready)
+        do idx = tid, (hi-k+1)*LA_NB, blockDim%x
+          kk = k + (idx-1)/LA_NB
+          if (upper == 0) then
+            cc = kk-1
+          else
+            cc = nt-kk
+          endif
+          jj = cc*LA_NB + mod(idx-1, LA_NB) + 1
+          s_x(idx) = 0.0_wp
+          if (jj <= m) s_x(idx) = x(jj)
+        enddo
+        if (tid == 1) then
+          s_xlo = k
+          s_xhi = hi
+        endif
+        call syncthreads()
+      endif
+      off = (k - s_xlo)*LA_NB
+      do mm = 1, 16
+        acc = acc + ta(mm)*s_x(off + ty + 4*(mm-1))
+      enddo
+      do mm = 1, 16
+        ta(mm) = tn(mm)
+      enddo
+    enddo
+    s_p(tx, ty) = acc
+    call syncthreads()
+    if (tid <= LA_NB) then
+      s_r(tid) = 0.0_wp
+      if (tid <= nr) s_r(tid) = x(i0+tid) - (((s_p(tid,1) + s_p(tid,2)) + s_p(tid,3)) + s_p(tid,4))
+    endif
+    call syncthreads()
+    acc = 0.0_wp
+    do mm = 1, 16
+      col = ty + 4*(mm-1)
+      if (col <= nr) acc = acc + iv(mm)*s_r(col)
+    enddo
+    s_p(tx, ty) = acc
+    call syncthreads()
+    if (tid <= nr) then
+      x(i0+tid) = ((s_p(tid,1) + s_p(tid,2)) + s_p(tid,3)) + s_p(tid,4)
+      call threadfence()
+    endif
+    call syncthreads()
+    if (tid == 1) then
+      call threadfence()
+      flags(b+1) = epoch
+    endif
+  end subroutine btrsv_kernel
+
+  attributes(global) subroutine rowscale_kernel(Y, ld, p, nb, c0, invD, W, ldw)
+  !W(q,c) = Y(q,c0+c-1)*invD(q), q=1..p, c=1..nb
+    integer, value :: ld, p, nb, c0, ldw
+    real(wp) :: Y(ld,*), invD(*), W(ldw,*)
+    integer :: q, c
+    q = (blockIdx%x-1)*blockDim%x + threadIdx%x
+    c = blockIdx%y
+    if ((q > p) .or. (c > nb)) return
+    W(q, c) = Y(q, c0+c-1)*invD(q)
+  end subroutine rowscale_kernel
+
+  attributes(global) subroutine blkdiag_kernel(Mm, L, ld, invD, i0, nb, G, p, err)
+  !Diagonal block rows/cols i0..i0+nb-1 of LDLTF: C = M(block) - G' (G = W'Y, the part of the
+  !factor already applied), then right-looking LDL' of C in shared memory. Writes invD, the
+  !block's U entries (upper part of Mm) and L entries; zero pivot -> err(1)=row, as the host.
+    integer, value :: ld, i0, nb, p
+    real(wp) :: Mm(ld,*), L(ld,*), invD(*), G(LA_NB,*)
+    integer :: err(*)
+    real(wp), shared :: s_C(LA_NB,LA_NB), s_l(LA_NB)
+    real(wp), shared :: s_inv
+    integer,  shared :: s_bad
+    integer  :: t, r, c, j, idx, w
+    real(wp) :: dj
+    t = threadIdx%x
+    if (err(1) /= 0) return
+    do idx = t, LA_NB*LA_NB, blockDim%x
+      c = (idx-1)/LA_NB + 1
+      r = idx - (c-1)*LA_NB
+      if ((r >= c) .and. (r <= nb)) then
+        if (p > 0) then
+          s_C(r,c) = Mm(i0-1+r, i0-1+c) - G(c,r)
+        else
+          s_C(r,c) = Mm(i0-1+r, i0-1+c)
+        endif
+      endif
+    enddo
+    call syncthreads()
+    do j = 1, nb
+      if (t == 1) then
+        dj = s_C(j,j)
+        if (dj == 0.0_wp) then
+          s_bad = 1
+          if (err(1) == 0) err(1) = i0-1+j
+        else
+          s_bad = 0
+          s_inv = 1.0_wp/dj
+          invD(i0-1+j) = s_inv
+        endif
+      endif
+      call syncthreads()
+      if (s_bad /= 0) return
+      if (t <= nb-j) then
+        r = j + t
+        s_l(r) = s_C(r,j)*s_inv
+        Mm(i0-1+j, i0-1+r) = s_l(r)
+        L(i0-1+r, i0-1+j)  = s_l(r)
+      endif
+      call syncthreads()
+      w = nb-j
+      do idx = t, w*w, blockDim%x
+        c = j + (idx-1)/w + 1
+        r = j + mod(idx-1, w) + 1
+        if (r >= c) s_C(r,c) = s_C(r,c) - s_C(r,j)*s_l(c)
+      enddo
+      call syncthreads()
+    enddo
+  end subroutine blkdiag_kernel
+
+  subroutine la_blk_factor(k1, n, ld)
+  !LDLTF rows k1..n by blocks of LA_NB rows (bordered form): for a block i0..i1 over the
+  !factorized leading p=i0-1 rows, Y = L11^-1 M(i0:i1,1:p)', W = invD*Y (= the block's U
+  !columns 1..p), G = W'Y, then the diagonal block from M - G'.
+    integer, intent(in) :: k1, n, ld
+    integer :: i0, i1, nbk, p
+    type(dim3) :: grid
+    do i0 = k1, n, LA_NB
+      i1 = min(i0+LA_NB-1, n)
+      nbk = i1-i0+1
+      p = i0-1
+      if (p > 0) then
+        call blas_check(cublasDgeam(la_hdl, CUBLAS_OP_T, CUBLAS_OP_N, p, nbk, 1.0_wp, la_M(i0,1), ld, &
+                                    0.0_wp, la_M(1,i0), ld, la_M(1,i0), ld), 'BLKF geam M')
+        call blas_check(cublasDtrsm_v2(la_hdl, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, &
+                                       CUBLAS_DIAG_UNIT, p, nbk, 1.0_wp, la_L, ld, la_M(1,i0), ld), 'BLKF trsm')
+        grid = dim3((p+255)/256, nbk, 1)
+        call rowscale_kernel<<<grid, 256>>>(la_M, ld, p, nbk, i0, la_invD, la_Wb, ld)
+        call blas_check(cublasDgemm_v2(la_hdl, CUBLAS_OP_T, CUBLAS_OP_N, nbk, nbk, p, 1.0_wp, la_Wb, ld, &
+                                       la_M(1,i0), ld, 0.0_wp, la_Gb, LA_NB), 'BLKF gemm')
+        call blas_check(cublasDgeam(la_hdl, CUBLAS_OP_N, CUBLAS_OP_N, p, nbk, 1.0_wp, la_Wb, ld, &
+                                    0.0_wp, la_M(1,i0), ld, la_M(1,i0), ld), 'BLKF geam U')
+        call blas_check(cublasDgeam(la_hdl, CUBLAS_OP_T, CUBLAS_OP_N, nbk, p, 1.0_wp, la_Wb, ld, &
+                                    0.0_wp, la_L(i0,1), ld, la_L(i0,1), ld), 'BLKF geam L')
+      endif
+      call blkdiag_kernel<<<1, 256>>>(la_M, la_L, ld, la_invD, i0, nbk, la_Gb, p, la_err)
+    enddo
+    call cuda_check(cudaGetLastError(), 'la_blk_factor: launch')
+  end subroutine la_blk_factor
+
+  subroutine la_trsv(A, lda, m, x, upper)
+  !x = T^-1 x, T the unit lower (upper=0: la_L) or unit upper (upper=1: la_M) factor triangle
+    integer, intent(in) :: lda, m, upper
+    real(wp), device :: A(lda,*), x(*)
+    integer :: nt
+    call la_inv_update(m)
+    nt = (m+LA_NB-1)/LA_NB
+    la_epoch = la_epoch + 1
+    if (upper == 0) then
+      call btrsv_kernel<<<nt, 256>>>(A, lda, m, x, la_Inv, 0, la_flags, la_cnt, la_epoch)
+    else
+      call btrsv_kernel<<<nt, 256>>>(A, lda, m, x, la_InvT, 1, la_flags, la_cnt, la_epoch)
+    endif
+  end subroutine la_trsv
+
   subroutine la_verify_leading(c, M, ld, invD, B)
   !ECG_GPU_LA_CHECK: the leading c x c blocks of the mirror must equal the host
   !arrays bit for bit (that is the invariant the partial upload relies on).
@@ -877,12 +1388,15 @@ contains
   !  MTMVL   dsymv on the lower triangle of B
   !  LDLTS   dtrsv(U'), x*invD, dtrsv(U)
   !  VMMTMV  dsymv + ddot (lower triangles of B and M)
+  !Unless ECG_GPU_LA_CUBLAS=1, LDLTF of >= LA_NB rows runs blocked (la_blk_factor),
+  !and the dtrsv/dsymv sweeps and the vector tail run in this module's kernels.
     integer  :: k,n,nM,nB,MaxIter,SpecifNorm,NumIter,ErrorCode
     real(wp) :: M(nM,*),invD(*),B(nB,*),v(*),w(*),x(*)
     real(wp) :: apprlambda,Tol,lambda,RelAcc
     integer  :: d, i, im, imax, herr(1), ierr, ncols, k1   !not "nb": that IS the dummy nB
-    real(wp) :: NormOfDiff,NormOfDiffPrev,t1,t2,tc,a,b2,xx,hv(1),tlast
-    logical  :: notconverged
+    real(wp) :: NormOfDiff,NormOfDiffPrev,t1,t2,tc,a,b2,xx,hv(1),tlast,hsc(2)
+    logical  :: notconverged, fast
+    integer  :: itmax
 
     if (nB /= nM) then
       write(*,'(1x,a)') 'FATAL gpu_gsepiis: H and S must share the leading dimension'
@@ -896,6 +1410,7 @@ contains
     endif
     call la_prepare(nM)
     d = min(k1, la_valid+1)
+    la_ivalid = min(la_ivalid, d-1)   !factor rows >= d change in this call
     if (la_check .and. (d > 1)) call la_verify_leading(d-1, M, nM, invD, B)
 
     !Upload everything with max(row,col) >= d: columns d..n (contiguous) and
@@ -922,19 +1437,29 @@ contains
     NormOfDiff=huge(NormOfDiff)
     NumIter=0
 
-    !LDLTF(k,n): rows k..n of the factor, one row at a time, as the host's
-    !unblocked path (the one the m=n single-row update always takes)
+    !LDLTF(k,n): rows k..n of the factor. One row at a time, as the host's
+    !unblocked path (the one the m=n single-row update always takes), or, for
+    !LA_NB or more rows (the cold k=1 factorization of a step), by blocks of
+    !LA_NB rows (la_blk_factor: same factor, BLAS-3 rounding order)
     herr(1)=0
     call cuda_check(cudaMemcpy(la_err, herr, 1), 'gpu_gsepiis: H2D err')
-    do i = k1, n
-      im = i-1
-      if (im > 0) then
-        call blas_check(cublasDcopy_v2(la_hdl, im, la_M(i,1), nM, la_M(1,i), 1), 'LDLTF dcopy')
-        call blas_check(cublasDtrsv_v2(la_hdl, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, CUBLAS_DIAG_UNIT, &
-                                       im, la_L, nM, la_M(1,i), 1), 'LDLTF dtrsv')
-      endif
-      call ldl_finish_kernel<<<1, LA_RED>>>(la_M, la_L, nM, la_invD, i, la_err)
-    enddo
+    if ((.not.la_cublas) .and. (n-k1+1 >= LA_NB)) then
+      call la_blk_factor(k1, n, nM)
+    else
+      do i = k1, n
+        im = i-1
+        if (im > 0) then
+          call blas_check(cublasDcopy_v2(la_hdl, im, la_M(i,1), nM, la_M(1,i), 1), 'LDLTF dcopy')
+          if ((.not.la_cublas) .and. (i == k1) .and. (im >= LA_NB)) then
+            call la_trsv(la_L, nM, im, la_M(1,i), 0)   !rows < k1: inverses current
+          else
+            call blas_check(cublasDtrsv_v2(la_hdl, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, CUBLAS_DIAG_UNIT, &
+                                           im, la_L, nM, la_M(1,i), 1), 'LDLTF dtrsv')
+          endif
+        endif
+        call ldl_finish_kernel<<<1, LA_RED>>>(la_M, la_L, nM, la_invD, i, la_err)
+      enddo
+    endif
     call cuda_check(cudaGetLastError(), 'gpu_gsepiis: ldl_finish launch')
     call cuda_check(cudaMemcpy(herr, la_err, 1), 'gpu_gsepiis: D2H err')
     if (herr(1) /= 0) then
@@ -949,30 +1474,48 @@ contains
     endif
 
     !inverse iteration
+    fast = (.not.la_cublas) .and. (n >= LA_NB)
+    itmax = MaxIter
     notconverged=.true.
-    do while ((notconverged).and.(NumIter<MaxIter))
+    do while ((notconverged).and.(NumIter<itmax))
       if (NumIter/=0) call blas_check(cublasDcopy_v2(la_hdl, n, la_x, 1, la_v, 1), 'II copy x->v')
-      call blas_check(cublasDsymv_v2(la_hdl, CUBLAS_FILL_MODE_LOWER, n, 1.0_wp, la_B, nM, &
-                                     la_v, 1, 0.0_wp, la_w, 1), 'II dsymv B')
+      if (fast) then
+        call la_symv(la_B, nM, n, la_v, la_w)
+      else
+        call blas_check(cublasDsymv_v2(la_hdl, CUBLAS_FILL_MODE_LOWER, n, 1.0_wp, la_B, nM, &
+                                       la_v, 1, 0.0_wp, la_w, 1), 'II dsymv B')
+      endif
       call blas_check(cublasDcopy_v2(la_hdl, n, la_w, 1, la_x, 1), 'II copy w->x')
-      call blas_check(cublasDtrsv_v2(la_hdl, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, CUBLAS_DIAG_UNIT, &
-                                     n, la_L, nM, la_x, 1), 'II dtrsv L')
-      call vmul_kernel<<<(n+255)/256, 256>>>(n, la_x, la_invD)
-      call blas_check(cublasDtrsv_v2(la_hdl, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_N, CUBLAS_DIAG_UNIT, &
-                                     n, la_M, nM, la_x, 1), 'II dtrsv U')
-      call blas_check(cublasIdamax_v2(la_hdl, n, la_x, 1, imax), 'II idamax')
-      call cuda_check(cudaMemcpy(hv, la_x(imax), 1), 'gpu_gsepiis: D2H max element')
-      t1 = abs(hv(1))
-      tlast = t1
-      call blas_check(cublasDscal_v2(la_hdl, n, 1.0_wp/t1, la_x, 1), 'II dscal')
-      call blas_check(cublasDdot_v2(la_hdl, n, la_x, 1, la_v, 1, a),  'II dot x.v')
-      call blas_check(cublasDdot_v2(la_hdl, n, la_v, 1, la_v, 1, b2), 'II dot v.v')
-      tc = a/b2
-      call blas_check(cublasDcopy_v2(la_hdl, n, la_x, 1, la_t, 1), 'II copy x->t')
-      call blas_check(cublasDaxpy_v2(la_hdl, n, -tc, la_v, 1, la_t, 1), 'II axpy')
-      call blas_check(cublasDnrm2_v2(la_hdl, n, la_t, 1, t2), 'II nrm2')
-      call blas_check(cublasDdot_v2(la_hdl, n, la_x, 1, la_x, 1, xx), 'II dot x.x')
-      NormOfDiff = t2/sqrt(xx)
+      if (fast) then
+        call la_trsv(la_L, nM, n, la_x, 0)
+        call vmul_kernel<<<(n+255)/256, 256>>>(n, la_x, la_invD)
+        call la_trsv(la_M, nM, n, la_x, 1)
+        !vector tail on the device: t1=|x(imax)|, x=x/t1, NormOfDiff; one copy back
+        call ii_post_kernel<<<1, LA_PB>>>(n, la_x, la_v, la_t, la_sc)
+        call cuda_check(cudaMemcpy(hsc, la_sc, 2), 'gpu_gsepiis: D2H tail scalars')
+        t1 = hsc(1)
+        tlast = t1
+        NormOfDiff = hsc(2)
+      else
+        call blas_check(cublasDtrsv_v2(la_hdl, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, CUBLAS_DIAG_UNIT, &
+                                       n, la_L, nM, la_x, 1), 'II dtrsv L')
+        call vmul_kernel<<<(n+255)/256, 256>>>(n, la_x, la_invD)
+        call blas_check(cublasDtrsv_v2(la_hdl, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_N, CUBLAS_DIAG_UNIT, &
+                                       n, la_M, nM, la_x, 1), 'II dtrsv U')
+        call blas_check(cublasIdamax_v2(la_hdl, n, la_x, 1, imax), 'II idamax')
+        call cuda_check(cudaMemcpy(hv, la_x(imax), 1), 'gpu_gsepiis: D2H max element')
+        t1 = abs(hv(1))
+        tlast = t1
+        call blas_check(cublasDscal_v2(la_hdl, n, 1.0_wp/t1, la_x, 1), 'II dscal')
+        call blas_check(cublasDdot_v2(la_hdl, n, la_x, 1, la_v, 1, a),  'II dot x.v')
+        call blas_check(cublasDdot_v2(la_hdl, n, la_v, 1, la_v, 1, b2), 'II dot v.v')
+        tc = a/b2
+        call blas_check(cublasDcopy_v2(la_hdl, n, la_x, 1, la_t, 1), 'II copy x->t')
+        call blas_check(cublasDaxpy_v2(la_hdl, n, -tc, la_v, 1, la_t, 1), 'II axpy')
+        call blas_check(cublasDnrm2_v2(la_hdl, n, la_t, 1, t2), 'II nrm2')
+        call blas_check(cublasDdot_v2(la_hdl, n, la_x, 1, la_x, 1, xx), 'II dot x.x')
+        NormOfDiff = t2/sqrt(xx)
+      endif
       if (Tol>0.0_wp) then
         if (NormOfDiff<=Tol) notconverged=.false.
       else
@@ -980,14 +1523,29 @@ contains
         NormOfDiffPrev=NormOfDiff
       endif
       NumIter=NumIter+1
+      if (notconverged .and. fast .and. (NumIter==MaxIter)) then
+        !The blocked solves multiply by explicit inverses of the 64x64 diagonal blocks.
+        !On an ill-conditioned basis that can leave NormOfDiff just above a tight Tol
+        !(seen: 1.3E-12 vs Tol=1E-12) where substitution (the host, cuBLAS) gets below
+        !it. Continue from x with the substitution sequence, up to MaxIter more.
+        if (la_check) write(*,'(1x,a,es9.2,a)') 'GPU-LA: blocked solve stalled at NormOfDiff=', &
+                                                NormOfDiff,'; continuing with substitution'
+        fast = .false.
+        itmax = 2*MaxIter
+        NormOfDiffPrev = huge(NormOfDiffPrev)
+      endif
     enddo
     RelAcc=NormOfDiff
     if (notconverged) ErrorCode=2
     !Rayleigh quotient: t1=x'Bx, t2=x'(H-lambda S)x. The last iteration solved
     !M*x = w/tlast (w = B*v), so x'Mx = x'w/tlast without another sweep over
     !M. Both forms carry rounding of order eps*|M|*|x|^2 in t2.
-    call blas_check(cublasDsymv_v2(la_hdl, CUBLAS_FILL_MODE_LOWER, n, 1.0_wp, la_B, nM, &
-                                   la_x, 1, 0.0_wp, la_t, 1), 'RQ dsymv B')
+    if ((.not.la_cublas) .and. (n >= LA_NB)) then
+      call la_symv(la_B, nM, n, la_x, la_t)
+    else
+      call blas_check(cublasDsymv_v2(la_hdl, CUBLAS_FILL_MODE_LOWER, n, 1.0_wp, la_B, nM, &
+                                     la_x, 1, 0.0_wp, la_t, 1), 'RQ dsymv B')
+    endif
     call blas_check(cublasDdot_v2(la_hdl, n, la_x, 1, la_t, 1, t1), 'RQ dot B')
     if (NumIter > 0) then
       call blas_check(cublasDdot_v2(la_hdl, n, la_x, 1, la_w, 1, t2), 'RQ dot x.w')

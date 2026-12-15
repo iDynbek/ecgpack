@@ -246,6 +246,14 @@ module globvars
   real(wp),allocatable,dimension(:),save  :: Glob_YCoeff
   real(wp),allocatable,dimension(:),save  :: Glob_YHYCoeff
 
+!Glob_YHYArePerms is .true. when every Y^{\dagger}Y matrix P is a 0/1 permutation,
+!P(Glob_YHYPerm(i,t),i)=1, that leaves Glob_MassMatrix invariant (identical
+!particles, reference particle not permuted). The H/S builds then use
+!MatrixElementsHSPerm_RG_2P instead of MatrixElementsHS_RG_2P. Set by SetYHYPermutations
+!whenever Glob_YHYMatr is (re)built.
+  logical,save :: Glob_YHYArePerms = .false.
+  integer,allocatable,dimension(:,:),save  :: Glob_YHYPerm
+
 !Variable Glob_GSEPSolutionMethod defines which method
 !is currently used to solve the general symmetric eigenvalue
 !problem. Initially wet set it to 'U', which means undefined
