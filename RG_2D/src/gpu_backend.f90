@@ -1,11 +1,16 @@
 module gpu_backend
-!CUDA backend for RG_2D matrix-element assembly. Compiled only with -DUSE_CUDA.
+!CUDA backend for RG_2P matrix-element assembly. Compiled only with -DUSE_CUDA.
 !
-!The kernels call the original host/device matrix-element routine in matelem.f90.
-!The original matrix-element routine reads managed mass and charge module arrays.
-!Basis and permutation arrays are staged explicitly on the device.
+!The kernels call the host/device matrix-element routines in matelem.f90:
+!MatrixElementsHSPerm_RG_2D when every Y+Y matrix is a plain particle permutation
+!(Glob_YHYArePerms), MatrixElementsHS_RG_2D otherwise. Those routines read the
+!managed mass and charge module arrays. The per-function matrices are built on the
+!device from the nonlinear parameters by the same matelem.f90 routines the host uses;
+!the Y+Y data is staged explicitly.
   use globvars        !Glob_* state, MPI symbols, wp / MPI_WP (via wp_def)
-  use matelem,   only: MatrixElementsHS_RG_2D, PrecomputeMatrices_L_A
+  use matelem,   only: MatrixElementsHS_RG_2D, MatrixElementsHSPerm_RG_2D, &
+                       GradientEntryFromPacked_RG_2D, PackedIndex_RG_2D, &
+                       PrecomputeFunction_L_A, PrecomputeFunction_AM_AMA
   use cudafor
   use cublas
   use cusolverDn
@@ -31,6 +36,7 @@ module gpu_backend
   logical, save :: use_la    = .false.   !ECG_GPU_LA=1: method-I eigensolve (GSEPIIS) on the GPU
   logical, save :: la_check  = .false.   !ECG_GPU_LA_CHECK=1: verify the mirror and shadow the host solve
   logical, save :: la_cublas = .false.   !ECG_GPU_LA_CUBLAS=1: cuBLAS symv/trsv, row-by-row LDLTF
+  logical, save :: grad_legacy = .false. !ECG_GPU_GRAD_LEGACY=1: one-thread-per-term gradient kernel
   integer, save :: batch_cap = 16384     !ECG_GPU_BATCH: max pairs per GPU call
   logical, save :: ctx_ready = .false.   !device context successfully initialised
 
@@ -53,11 +59,12 @@ module gpu_backend
   !Now: allocated once, grown on demand, released in gpu_finalize. The constants
   !are uploaded once; the basis once per build instead of once per chunk.
   real(wp), device, allocatable, save :: d_Lm(:,:,:), d_Am(:,:,:)
+  real(wp), device, allocatable, save :: d_AMm(:,:,:), d_AMAm(:,:,:), d_par(:,:)  !A*M, sym(A*M*A), parameters
+  integer,  device, allocatable, save :: d_perm(:,:)       !Glob_YHYPerm (permutation form only)
   integer, device, allocatable, save :: d_im(:), d_imm(:)
   real(wp), device, allocatable, save :: d_YHY(:), d_coeff(:)
   integer,  device, allocatable, save :: d_k(:), d_l(:), d_gl(:)
   real(wp), device, allocatable, save :: d_H(:), d_S(:), d_Dk(:), d_Dl(:)
-  real(wp), allocatable, save         :: Lh(:,:,:), Ah(:,:,:)  !host workspace
   integer, allocatable, save          :: im(:), imm(:)
   integer, save :: cap_basis = 0    !3rd extent of the staged basis arrays
   integer, save :: cap_pairs = 0    !length of the per-pair buffers
@@ -112,6 +119,15 @@ module gpu_backend
                                             !65536 (V100 per-block reg limit), so heavy atoms (large
                                             !NumYHYTerms, e.g. Carbon=720) launch instead of failing.
                                             !One-thread-per-term busted this at ~258 terms.
+  !Cooperative gradient kernel (me_perm_grad_grp_kernel): GG_GPW groups of NN lanes per warp,
+  !one Y+Y term per group at a time; per-group shared arrays carry a padded group index GG_GP.
+  integer, parameter :: GG_BLK = 64                         !threads per block
+  integer, parameter :: GG_GPW = 32/NN                      !groups per warp
+  integer, parameter :: GG_NG  = (GG_BLK/32)*GG_GPW         !groups per block
+  integer, parameter :: GG_GP  = GG_NG + 1 - mod(GG_NG,2)   !odd leading dimension (bank spread)
+  integer, parameter :: GG_PT  = 2                          !sV slots after KV, KW: potential pairs
+  integer, parameter :: GG_NV  = max(20, GG_PT+5*(NN/2))    !per-term vectors in shared memory
+  integer, parameter :: GG_NR  = 11                         !per-lane partial sums
 
   !Signatures of matform's StoreHS / StoreHSD, matched exactly so those routines
   !can be handed in as callbacks. The chunk loops call them one pair at a time.
@@ -206,6 +222,8 @@ contains
       la_check = (ios==0).and.(val(1:1)=='1')
       call get_environment_variable('ECG_GPU_LA_CUBLAS', val, status=ios)
       la_cublas = (ios==0).and.(val(1:1)=='1')
+      call get_environment_variable('ECG_GPU_GRAD_LEGACY', val, status=ios)
+      grad_legacy = (ios==0).and.(val(1:1)=='1')
       if (use_la.and.(Glob_NumOfProcs>1)) then
         !The host method-I routines take MPI-parallel branches at np>1; the GPU
         !solve is written for the single-rank case only.
@@ -214,7 +232,7 @@ contains
       endif
       if (.not.use_la) la_check = .false.
       write(*,'(1x,a)')             '---------------- GPU backend ----------------'
-      write(*,'(1x,a,l1,a,i0)')     '  ME on GPU=',use_me,'   batch=',batch_cap
+      write(*,'(1x,a,l1,a,i0,a,l1)') '  ME on GPU=',use_me,'   batch=',batch_cap,'   legacy grad=',grad_legacy
       if (.not.use_me) write(*,'(1x,a)') '  (GPU disabled: matrix elements run on CPU)'
       write(*,'(1x,a,l1)')          '  eig on GPU=',use_eig
       write(*,'(1x,a,l1,a,l1,a,l1)') '  method-I solve on GPU=',use_la,'   check=',la_check, &
@@ -227,6 +245,7 @@ contains
     call MPI_BCAST(use_la,     1, MPI_LOGICAL, 0, MPI_COMM_WORLD, Glob_MPIErrCode)
     call MPI_BCAST(la_check,   1, MPI_LOGICAL, 0, MPI_COMM_WORLD, Glob_MPIErrCode)
     call MPI_BCAST(la_cublas,  1, MPI_LOGICAL, 0, MPI_COMM_WORLD, Glob_MPIErrCode)
+    call MPI_BCAST(grad_legacy,1, MPI_LOGICAL, 0, MPI_COMM_WORLD, Glob_MPIErrCode)
     if (.not.(use_me.or.use_la)) return
 
     !Bring up the device context on every rank, then agree COLLECTIVELY: if ANY
@@ -297,29 +316,51 @@ contains
     allocate(d_YHY(n*n*nterms), d_coeff(nterms))
     call cuda_check(cudaMemcpy(d_YHY,   Glob_YHYMatr,  n*n*nterms), 'stage_constants: YHY matrices')
     call cuda_check(cudaMemcpy(d_coeff, Glob_YHYCoeff, nterms),     'stage_constants: YHY coefficients')
+    if (allocated(d_perm)) deallocate(d_perm)
+    if (Glob_YHYArePerms) then
+      allocate(d_perm(n,nterms))
+      call cuda_check(cudaMemcpy(d_perm, Glob_YHYPerm, n*nterms), 'stage_constants: YHY permutations')
+    endif
     cap_terms = nterms; consts_ready = .true.
   end subroutine stage_constants
 
   subroutine stage_basis(n, np, Kmax)
-  !Recompute the hoisted per-function matrices and upload them ONCE per build.
-  !(They used to be re-uploaded for every chunk, so a 12-chunk build shipped the
-  !whole basis 12 times.) The buffers only ever grow.
+  !Upload the np x Kmax nonlinear parameters ONCE per build and build L, A (and, for the
+  !permutation form, A*M and sym(A*M*A)) on the device, one thread per function, with the
+  !host's routines (PrecomputeFunction_L_A, PrecomputeFunction_AM_AMA). Shipping the
+  !parameters instead of 2-4 n x n x K matrices built on the host was 1.6 -> 0.4 ms per
+  !build at C K=8000 (H100). The buffers only ever grow.
     integer, intent(in) :: n, np, Kmax
+    integer :: perm_form
     if (Kmax > cap_basis) then
-      if (allocated(Lh))   deallocate(Lh, Ah, im, imm)
-      if (allocated(d_Lm)) deallocate(d_Lm, d_Am, d_im, d_imm)
-      allocate(Lh(n,n,Kmax), Ah(n,n,Kmax), im(Kmax), imm(Kmax))
-      allocate(d_Lm(n,n,Kmax), d_Am(n,n,Kmax), d_im(Kmax), d_imm(Kmax))
+      if (allocated(im))   deallocate(im, imm)
+      if (allocated(d_Lm)) deallocate(d_Lm, d_Am, d_AMm, d_AMAm, d_par, d_im, d_imm)
+      allocate(im(Kmax), imm(Kmax))
+      allocate(d_Lm(n,n,Kmax), d_Am(n,n,Kmax), d_AMm(n,n,Kmax), d_AMAm(n,n,Kmax))
+      allocate(d_par(np,Kmax), d_im(Kmax), d_imm(Kmax))
       cap_basis = Kmax
     endif
-    call PrecomputeMatrices_L_A(np,Kmax,Glob_NonlinParam(1:np,1:Kmax),Lh,Ah)
     im(1:Kmax) = Glob_Index(1:Kmax,1)
     imm(1:Kmax) = Glob_Index(1:Kmax,2)
     call cuda_check(cudaMemcpy(d_im, im, Kmax), 'stage_basis: angular index')
     call cuda_check(cudaMemcpy(d_imm, imm, Kmax), 'stage_basis: second angular index')
-    call cuda_check(cudaMemcpy(d_Lm,  Lh,  n*n*Kmax), 'stage_basis: L')
-    call cuda_check(cudaMemcpy(d_Am,  Ah,  n*n*Kmax), 'stage_basis: A')
+    call cuda_check(cudaMemcpy(d_par, Glob_NonlinParam(1:np,1:Kmax), np*Kmax), 'stage_basis: parameters')
+    perm_form = 0
+    if (Glob_YHYArePerms) perm_form = 1
+    call stage_kernel<<<(Kmax+127)/128, 128>>>(d_par, np, Kmax, perm_form, d_Lm, d_Am, d_AMm, d_AMAm)
+    call cuda_check(cudaGetLastError(), 'stage_basis: launch')
   end subroutine stage_basis
+
+  attributes(global) subroutine stage_kernel(par, np, Kmax, perm_form, Lm, Am, AMm, AMAm)
+  !One thread per basis function g: L, A (and A*M, sym(A*M*A) if perm_form /= 0).
+    integer, value :: np, Kmax, perm_form
+    real(wp) :: par(np,Kmax), Lm(NN,NN,Kmax), Am(NN,NN,Kmax), AMm(NN,NN,Kmax), AMAm(NN,NN,Kmax)
+    integer  :: g
+    g = (blockIdx%x-1)*blockDim%x + threadIdx%x
+    if (g > Kmax) return
+    call PrecomputeFunction_L_A(par(1,g), Lm(1,1,g), Am(1,1,g))
+    if (perm_form /= 0) call PrecomputeFunction_AM_AMA(Am(1,1,g), AMm(1,1,g), AMAm(1,1,g))
+  end subroutine stage_kernel
 
   subroutine ensure_pair_capacity(npairs, npt2, need_grad)
   !Grow the per-pair buffers if this build needs more room than the last one.
@@ -453,7 +494,7 @@ contains
     real(wp)         :: Hout(*), Sout(*)
     real(wp), shared :: sh_H, sh_S
     integer  :: pair_idx, j, qbase, k0, l0, istat
-    real(wp) :: Hkl, Skl, Tkl, Vkl, coeff, hsum, ssum
+    real(wp) :: Hkl, Skl, Tkl, Vkl, coeff
     real(wp) :: dDk(2*NNP), dDl(2*NNP)   !unused energy-path gradient outputs
     real(wp) :: accH, accS               !this thread's partial sums
 
@@ -503,9 +544,14 @@ contains
     call cuda_check(cudaMemcpy(d_l, l_list, npairs), 'cuf_compute_matelem_batch: H2D l list')
 
     blk = min(nterms, CUF_BLK)
-    call me_energy_kernel<<<npairs, blk>>>(d_Lm, d_Am, d_im, d_imm, np, Kmax, d_k, d_l, &
-        d_YHY, d_coeff, nterms, n, nprocs, procid, &
-        d_H, d_S)
+    if (Glob_YHYArePerms) then
+      call me_perm_energy_kernel<<<npairs, blk>>>(d_Am, d_AMm, d_AMAm, d_im, d_imm, Kmax, d_k, d_l, &
+          d_perm, d_coeff, nterms, n, nprocs, procid, d_H, d_S)
+    else
+      call me_energy_kernel<<<npairs, blk>>>(d_Lm, d_Am, d_im, d_imm, np, Kmax, d_k, d_l, &
+          d_YHY, d_coeff, nterms, n, nprocs, procid, &
+          d_H, d_S)
+    endif
     call cuda_check(cudaGetLastError(),      'cuf_compute_matelem_batch: energy kernel launch')
     call cuda_check(cudaDeviceSynchronize(), 'cuf_compute_matelem_batch: energy kernel execution')
 
@@ -589,6 +635,612 @@ contains
     enddo
   end subroutine me_grad_kernel
 
+  !Permutation-form kernels (Glob_YHYArePerms): same layout as the two kernels above, with
+  !MatrixElementsHSPerm_RG_2D per term. Each thread sums its terms (and, for gradients, the
+  !packed matrices Xk, Xl) before one shared atomic per value; after the block reduction the
+  !gradient is formed once per pair (GradientEntryFromPacked_RG_2D), one entry per thread.
+  attributes(global) subroutine me_perm_energy_kernel(Am, AMm, AMAm, im, imm, Kmax, k_list, l_list, &
+      perm, YHYCoeff, nterms, n, nprocs, procid, Hout, Sout)
+    integer, value   :: Kmax, nterms, n, nprocs, procid
+    real(wp)         :: Am(n,n,Kmax), AMm(n,n,Kmax), AMAm(n,n,Kmax)
+    integer          :: im(*), imm(*), k_list(*), l_list(*), perm(n,*)
+    real(wp)         :: YHYCoeff(*), Hout(*), Sout(*)
+    real(wp), shared :: sh_H, sh_S
+    integer  :: pair_idx, j, qbase, k0, l0, istat
+    real(wp) :: accH, accS
+    real(wp) :: dX(2*NNP)                     !unused energy-path gradient accumulator
+
+    pair_idx = blockIdx%x
+    qbase = (pair_idx-1)*nterms - 1
+    k0    = k_list(pair_idx)
+    l0    = l_list(pair_idx)
+    if (threadIdx%x==1) then
+      sh_H=0.0_wp; sh_S=0.0_wp
+    endif
+    call syncthreads()
+    accH = 0.0_wp; accS = 0.0_wp
+    do j = threadIdx%x, nterms, blockDim%x
+      if (mod(qbase+j, nprocs) == procid) then
+        call MatrixElementsHSPerm_RG_2D(im(k0), imm(k0), im(l0), imm(l0), Am(1,1,k0), Am(1,1,l0), &
+            AMm(1,1,k0), AMm(1,1,l0), AMAm(1,1,k0), AMAm(1,1,l0), perm(1,j), YHYCoeff(j), &
+            .false., .false., accH, accS, dX, dX)
+      endif
+    enddo
+    istat = atomicadd(sh_H, accH)
+    istat = atomicadd(sh_S, accS)
+    call syncthreads()
+    if (threadIdx%x==1) then
+      Hout(pair_idx)=sh_H; Sout(pair_idx)=sh_S
+    endif
+  end subroutine me_perm_energy_kernel
+
+  attributes(global) subroutine me_perm_grad_kernel(Lm, Am, AMm, AMAm, im, imm, np, Kmax, &
+      k_list, l_list, grad_l_flag, perm, YHYCoeff, nterms, n, nprocs, procid, &
+      Hout, Sout, Dkout, Dlout)
+    integer, value   :: np, Kmax, nterms, n, nprocs, procid
+    real(wp)         :: Lm(n,n,Kmax), Am(n,n,Kmax), AMm(n,n,Kmax), AMAm(n,n,Kmax)
+    integer          :: im(*), imm(*), k_list(*), l_list(*), grad_l_flag(*), perm(n,*)
+    real(wp)         :: YHYCoeff(*)
+    real(wp)         :: Hout(*), Sout(*), Dkout(*), Dlout(*)   !Dk/Dl slabs (2*np,npairs) flattened
+    real(wp), shared :: sh_H, sh_S
+    real(wp), shared :: sh_Xk(2*NNP), sh_Xl(2*NNP)
+    integer  :: pair_idx, j, qbase, k0, l0, istat, q, npt2, nthr
+    real(wp) :: accH, accS, Xk(2*NNP), Xl(2*NNP)
+    logical  :: gl
+
+    pair_idx = blockIdx%x
+    nthr     = blockDim%x
+    npt2     = 2*np
+    if (threadIdx%x==1) then
+      sh_H=0.0_wp; sh_S=0.0_wp
+    endif
+    do q=threadIdx%x,npt2,nthr
+      sh_Xk(q)=0.0_wp; sh_Xl(q)=0.0_wp
+    enddo
+    call syncthreads()
+
+    qbase = (pair_idx-1)*nterms - 1
+    k0    = k_list(pair_idx)
+    l0    = l_list(pair_idx)
+    gl    = (grad_l_flag(pair_idx)==1)
+    accH = 0.0_wp; accS = 0.0_wp
+    do q=1,npt2
+      Xk(q)=0.0_wp; Xl(q)=0.0_wp
+    enddo
+    do j = threadIdx%x, nterms, nthr
+      if (mod(qbase+j, nprocs) == procid) then
+        call MatrixElementsHSPerm_RG_2D(im(k0), imm(k0), im(l0), imm(l0), Am(1,1,k0), Am(1,1,l0), &
+            AMm(1,1,k0), AMm(1,1,l0), AMAm(1,1,k0), AMAm(1,1,l0), perm(1,j), YHYCoeff(j), &
+            .true., gl, accH, accS, Xk, Xl)
+      endif
+    enddo
+    istat = atomicadd(sh_H, accH)
+    istat = atomicadd(sh_S, accS)
+    do q=1,npt2
+      istat = atomicadd(sh_Xk(q), Xk(q))
+      if (gl) istat = atomicadd(sh_Xl(q), Xl(q))
+    enddo
+    call syncthreads()
+
+    if (threadIdx%x==1) then
+      Hout(pair_idx)=sh_H; Sout(pair_idx)=sh_S
+    endif
+    do q=threadIdx%x,npt2,nthr
+      Dkout((pair_idx-1)*npt2+q) = GradientEntryFromPacked_RG_2D(q, Lm(1,1,k0), sh_Xk)
+      if (gl) then
+        Dlout((pair_idx-1)*npt2+q) = GradientEntryFromPacked_RG_2D(q, Lm(1,1,l0), sh_Xl)
+      else
+        Dlout((pair_idx-1)*npt2+q) = 0.0_wp
+      endif
+    enddo
+  end subroutine me_perm_grad_kernel
+
+  !Cooperative permutation-form gradient kernel (default for Glob_YHYArePerms; the per-thread
+  !me_perm_grad_kernel above stays selectable with ECG_GPU_GRAD_LEGACY=1).
+  !WHY: one thread per term needs ~5.5 KB of per-term state at nn=8 (R, Cm, W, ~20 vectors and
+  !the 2*2*np gradient accumulators). That cannot live in 255 registers, so it sat in local
+  !memory; at 256 threads/SM the working set (~1.4 MB) is far beyond L1 and every local access
+  !went to L2. Here a GROUP of nn lanes evaluates one term: lane i owns row i of every n x n
+  !matrix, the per-term matrices and vectors the lanes exchange live in shared memory (no
+  !dynamically indexed private arrays), and a lane keeps only its own rows in registers.
+  !Algebra is that of MatrixElementsHSPerm_RG_2D (the RG_2P kernel with the signs of the D-wave
+  !prefactor: every tau333/tau334 term flips, see MatrixElementsHSPerm_RG_2D), except that R = inv(tAkl)
+  !comes from a Gauss-Jordan elimination (the host: Cholesky, triangular inverse, product).
+  !Also rounded differently: the sums over the lanes of a group (tau1.., Vkl, the sigma weights,
+  !Cmat and dv accumulation order), the potential-energy divisions (1/m and 1/e1 products), and
+  !the off-diagonal Z entries (formed from whichever row the lane owns).
+  !Layout: block = GG_BLK threads = GG_NW warps; each warp holds GG_GPW groups of nn lanes (the
+  !remaining 32 mod nn lanes idle in the term loop). Groups take the pair's terms (those of this
+  !MPI rank) round-robin; every group of a block runs the same number of iterations (a missing
+  !term is replaced by a real one with weight 0), so the warp never diverges at a syncwarp.
+  !Gradient sums: Xk entry (i,i+d mod nn), d=0..nn/2, is a register of lane i (same slot for
+  !every term); Xl is accumulated in the ket frame, whose packed index depends on the term, in a
+  !per-group shared slab (the nn lanes of a group always hit distinct entries). Both are reduced
+  !over the block once, after the last term; the gradient is then formed as in the legacy kernel.
+  attributes(global) subroutine me_perm_grad_grp_kernel(Lm, Am, AMm, AMAm, im, imm, Kmax, &
+      k_list, l_list, grad_l_flag, perm, YHYCoeff, nterms, nprocs, procid, &
+      Hout, Sout, Dkout, Dlout)
+    integer, value   :: Kmax, nterms, nprocs, procid
+    real(wp)         :: Lm(NN,NN,Kmax), Am(NN,NN,Kmax), AMm(NN,NN,Kmax), AMAm(NN,NN,Kmax)
+    integer          :: im(*), imm(*), k_list(*), l_list(*), grad_l_flag(*), perm(NN,*)
+    real(wp)         :: YHYCoeff(*)
+    real(wp)         :: Hout(*), Sout(*), Dkout(*), Dlout(*)   !Dk/Dl slabs (2*np,npairs) flattened
+    !per pair (block): the two functions' matrices and the scaled charges
+    real(wp), shared :: sAk(NN,NN), sAl(NN,NN), sAMk(NN,NN), sAMl(NN,NN), sAMAk(NN,NN), sAMAl(NN,NN)
+    real(wp), shared :: sCh(0:NN,0:NN)
+    !per group (first index; GG_GP is odd so the groups of a warp fall in different banks)
+    real(wp), shared :: sR(GG_GP,NN,NN)       !R = inv(tAkl)
+    real(wp), shared :: sW(GG_GP,NN,NN)       !Cmat rows, then W' = ((12X+Cmat)*R)'
+    real(wp), shared :: sPv(GG_GP,NN,2)       !Gauss-Jordan pivot row (double-buffered)
+    real(wp), shared :: sV(GG_GP,NN,GG_NV)    !per-term vectors, one entry per lane
+    real(wp), shared :: sRd(GG_GP,NN,GG_NR)   !per-lane partial sums
+    real(wp), shared :: sXl(GG_GP,2*NNP)      !Xl of the group (ket frame)
+    integer,  shared :: sPm(GG_GP,NN)         !the group's current permutation
+    !per block: reduced sums
+    real(wp), shared :: sXk(2*NNP), sXb(2*NNP), sH, sS
+    integer, parameter :: ND = NN/2
+    !sV slots
+    integer, parameter :: KV=1, KW=2, DV1=3, DV2=4, DV3=5, DV4=6, PUV=7, PUB=8, PVK=9, PWK=10, &
+                          U3=11, U33=12, Q1=13, Q2=14, Q3=15, Q4=16, U1=17, U11=18, U2=19, U22=20
+    integer  :: tid, pair_idx, k0, l0, mk, mmk, ml, mml, qbase, j0, nown, nit, it, o, jt
+    integer  :: lw, wid, gw, li, ig, gmask, q, ir, ic, i, j, k, kb, c, d, cc, cj, side, s1, s2, pli, pc, p, istat
+    logical  :: gl, active
+    integer  :: pm(NN)
+    real(wp) :: wt, t, t1, t2, t3, t4, det, m, Skl, Hkl, Tkl, Vkl, h, tq
+    real(wp) :: tau1, tau2, tau22, tau223, tau224, tau3, tau33, tau333, tau334
+    real(wp) :: ui, bi, vi, wi, uj, bj, vj, wj, rii, e1, se1, alv, alb, gav, gab
+    real(wp) :: ta, tb, tc, td, et, tn, c1w, t5m, t3m, ch, w1c, w2c, w5c, w6c, f4m, f4hm
+    real(wp) :: sigK, sig1, sig2, sig5, sig6, vp, dv1v, dv2v, dv3v, dv4v, cdg
+    real(wp) :: rm, r1, rs, sg, pp1, pp2, pp3, pp4
+    real(wp) :: puvi, pubi, pvki, pwki, u1i, u11i, u2i, u22i, kll, gg, tf, zz
+    real(wp) :: rw(NN), kr(NN), cmr(NN), br(NN), pv, rp, sc, fr
+    real(wp) :: accHt, accSt, accH(0:ND), accS(0:ND)
+
+    tid      = threadIdx%x
+    pair_idx = blockIdx%x
+    k0 = k_list(pair_idx); l0 = l_list(pair_idx)
+    mk = im(k0); mmk = imm(k0); ml = im(l0); mml = imm(l0)
+    gl = (grad_l_flag(pair_idx)==1)
+
+    do q = tid, NN*NN, blockDim%x
+      ic = (q-1)/NN + 1; ir = q - (ic-1)*NN
+      sAk(ir,ic)  = Am(ir,ic,k0);  sAl(ir,ic)  = Am(ir,ic,l0)
+      sAMk(ir,ic) = AMm(ir,ic,k0); sAMl(ir,ic) = AMm(ir,ic,l0)
+      sAMAk(ir,ic) = AMAm(ir,ic,k0); sAMAl(ir,ic) = AMAm(ir,ic,l0)
+    enddo
+    do q = tid, (NN+1)*(NN+1), blockDim%x
+      ic = (q-1)/(NN+1); ir = q-1 - ic*(NN+1)
+      sCh(ir,ic) = Glob_ScaledPseudoChargeMatrix(ir,ic)
+    enddo
+    do q = tid, 2*NNP, blockDim%x
+      sXk(q) = 0.0_wp; sXb(q) = 0.0_wp
+      do i = 1, GG_GP
+        sXl(i,q) = 0.0_wp
+      enddo
+    enddo
+    if (tid==1) then
+      sH = 0.0_wp; sS = 0.0_wp
+    endif
+    call syncthreads()
+
+    lw  = iand(tid-1, 31)
+    wid = (tid-1)/32
+    gw  = lw/NN
+    li  = lw - gw*NN + 1
+    active = (gw < GG_GPW)
+    ig  = wid*GG_GPW + gw + 1
+    gmask = ishft(ishft(1,NN)-1, gw*NN)
+
+    !this rank's terms of the pair: j = j0, j0+nprocs, ... (mod(qbase+j,nprocs)==procid)
+    qbase = (pair_idx-1)*nterms - 1
+    j0    = 1 + modulo(procid - qbase - 1, nprocs)
+    nown  = 0
+    if (j0 <= nterms) nown = (nterms - j0)/nprocs + 1
+    nit   = (nown + GG_NG - 1)/GG_NG
+
+    accHt = 0.0_wp; accSt = 0.0_wp
+    do d = 0, ND
+      accH(d) = 0.0_wp; accS(d) = 0.0_wp
+    enddo
+    if (active) then
+      do it = 0, nit-1
+        o = (ig-1) + it*GG_NG
+        if (o < nown) then
+          jt = j0 + o*nprocs; wt = YHYCoeff(jt)
+        else
+          jt = j0; wt = 0.0_wp
+        endif
+        call syncwarp(gmask)                 !the previous term's shared reads are done
+        do c = 1, NN
+          pm(c) = perm(c,jt)
+        enddo
+        pli = perm(li,jt)
+        sPm(ig,li) = pli
+        s1 = 1; s2 = 1
+        do c = 1, NN
+          if (pm(c) == ml)  s1 = c
+          if (pm(c) == mml) s2 = c
+        enddo
+
+        !R = inv(tAkl), tAkl = Ak + P'*Al*P, by Gauss-Jordan elimination in place: lane li holds row
+        !li (rw); step k publishes the pivot row (double-buffered in sPv, so one syncwarp per step)
+        !and every lane eliminates column k from its row. tAkl is SPD, so no pivoting is needed and
+        !det(tAkl) is the product of the pivots. R is symmetrized at the end ((R+R')/2): the code
+        !below reads R(i,j) and R(j,i) interchangeably.
+        do c = 1, NN
+          rw(c) = sAk(li,c) + sAl(pli,pm(c))
+        enddo
+        det = ONE
+        do k = 1, NN
+          kb = 2 - mod(k,2)
+          if (li == k) then
+            do c = 1, NN
+              sPv(ig,c,kb) = rw(c)
+            enddo
+          endif
+          call syncwarp(gmask)
+          pv  = sPv(ig,k,kb)
+          det = det*pv
+          rp  = ONE/pv
+          if (li == k) then
+            sc = rp; fr = 0.0_wp; t = rp
+          else
+            sc = ONE; fr = rw(k)*rp; t = -rw(k)*rp
+          endif
+          do c = 1, NN
+            rw(c) = sc*rw(c) - fr*sPv(ig,c,kb)
+          enddo
+          rw(k) = t
+        enddo
+        do c = 1, NN
+          sR(ig,li,c) = rw(c)
+        enddo
+        call syncwarp(gmask)
+        do c = 1, NN
+          if (c /= li) rw(c) = ONEHALF*(rw(c) + sR(ig,c,li))
+        enddo
+        call syncwarp(gmask)                 !everyone has read the unsymmetrized rows
+        do c = 1, NN
+          sR(ig,li,c) = rw(c)
+        enddo
+        call syncwarp(gmask)
+
+        tau3   = sR(ig,mk,s1)
+        tau33  = sR(ig,mmk,s2)
+        tau333 = sR(ig,mk,s2)
+        tau334 = sR(ig,mmk,s1)
+        m   = tau3*tau33 + tau333*tau334
+        t   = FOUR*det*sqrt(det)
+        Skl = Glob_PiRaised3n2*m/t
+        vi = sR(ig,li,mk); wi = sR(ig,li,mmk); ui = sR(ig,li,s1); bi = sR(ig,li,s2)
+
+        !row li of K = R*Y, Y(c,j) = (Al*M)(perm(c),perm(j)); tau1 = tr(K*Ak); rows m_k, mm_k kept
+        do j = 1, NN
+          t = 0.0_wp
+          do c = 1, NN
+            t = t + rw(c)*sAMl(pm(c),pm(j))
+          enddo
+          kr(j) = t
+        enddo
+        t = 0.0_wp
+        do c = 1, NN
+          t = t + kr(c)*sAk(c,li)
+        enddo
+        sRd(ig,li,1) = t
+        if (li == mk) then
+          do c = 1, NN
+            sV(ig,c,KV) = kr(c)
+          enddo
+        endif
+        if (li == mmk) then
+          do c = 1, NN
+            sV(ig,c,KW) = kr(c)
+          enddo
+        endif
+        call syncwarp(gmask)
+        tau1 = 0.0_wp
+        do i = 1, NN
+          tau1 = tau1 + sRd(ig,i,1)
+        enddo
+        t1 = 0.0_wp; t2 = 0.0_wp
+        do j = 1, NN
+          t1 = t1 + sV(ig,j,KV)*sAk(j,li)
+          t2 = t2 + sV(ig,j,KW)*sAk(j,li)
+        enddo
+        sRd(ig,li,2) = t1*ui
+        sRd(ig,li,3) = t2*bi
+        sRd(ig,li,4) = t1*bi
+        sRd(ig,li,5) = t2*ui
+        call syncwarp(gmask)
+        tau2 = 0.0_wp; tau22 = 0.0_wp; tau223 = 0.0_wp; tau224 = 0.0_wp
+        do i = 1, NN
+          tau2   = tau2   + sRd(ig,i,2)
+          tau22  = tau22  + sRd(ig,i,3)
+          tau223 = tau223 + sRd(ig,i,4)
+          tau224 = tau224 + sRd(ig,i,5)
+        enddo
+        h   = tau3*tau22 + tau33*tau2 + tau333*tau224 + tau334*tau223
+        Tkl = Skl*(SIX*tau1 + FOUR*h/m)
+
+        !potential energy and the weights of its gradient. Lane li evaluates the diagonal term li
+        !and the pairs (li, li+d mod nn), d = 1..nn/2 (for even nn the d = nn/2 pairs only from the
+        !lanes li <= nn/2), so every pair is evaluated once, in the orientation (min,max) of
+        !MatrixElementsHSPerm_RG_2D. A pair's Cmat entry and dv increments reach its other lane
+        !through sV; each lane assembles its own row of Cmat (in sW, free until W is formed) and
+        !its own dv entries. One division per term (1/m) and one per diagonal term or pair (1/e1).
+        t3m = ONETHIRD/m
+        rm  = ONE/m
+        tq  = Skl*(TWO/Glob_SqrtPi)
+        rii = sR(ig,li,li)
+        e1  = rii
+        se1 = sqrt(e1); r1 = ONE/e1; rs = se1*r1
+        ta = vi*ui; tb = wi*bi; tc = vi*bi; td = wi*ui
+        et = ta*tb + tc*td
+        tn = tau3*tb + tau33*ta + tau333*td + tau334*tc
+        t  = tq*(ONE-ONETHIRD*tn*(rm*r1) + ONEFIFTH*et*(rm*r1*r1))*rs
+        ch = sCh(li,0)
+        vp = ch*t
+        c1w = ch*(TWO/Glob_SqrtPi)*(r1*rs)
+        t5m = ONEFIFTH*(r1*rm)
+        cdg  = c1w*(ONE+(et*r1-tn)*(r1*rm))
+        sigK = c1w*(ONEFIFTH*et*r1-ONETHIRD*tn)*(rm*rm)
+        sig1 = c1w*t3m*ta
+        sig2 = c1w*t3m*tb
+        sig5 = c1w*t3m*tc
+        sig6 = c1w*t3m*td
+        w1c = c1w*(t3m*tau3-t5m*ta)
+        w2c = c1w*(t3m*tau33-t5m*tb)
+        w5c = c1w*(t3m*tau333-t5m*tc)
+        w6c = c1w*(t3m*tau334-t5m*td)
+        dv1v = w2c*vi + w5c*wi
+        dv2v = w1c*wi + w6c*vi
+        dv3v = w2c*ui + w6c*bi
+        dv4v = w1c*bi + w5c*ui
+        do d = 1, ND                           !the pairs this lane owns
+          if ((2*d == NN) .and. (li > d)) cycle
+          cj = li + d
+          if (cj > NN) cj = cj - NN
+          if (li < cj) then
+            e1 = rii + sR(ig,cj,cj); ch = sCh(li,cj); sg = ONE
+          else
+            e1 = sR(ig,cj,cj) + rii; ch = sCh(cj,li); sg = -ONE
+          endif
+          e1  = e1 - sR(ig,cj,li) - sR(ig,cj,li)
+          se1 = sqrt(e1); r1 = ONE/e1; rs = se1*r1
+          alv = sg*(vi - sR(ig,cj,mk))
+          alb = sg*(wi - sR(ig,cj,mmk))
+          gav = sg*(ui - sR(ig,cj,s1))
+          gab = sg*(bi - sR(ig,cj,s2))
+          ta = alv*gav; tb = alb*gab; tc = alv*gab; td = alb*gav
+          et = ta*tb + tc*td
+          tn = tau3*tb + tau33*ta + tau333*td + tau334*tc
+          t  = tq*(ONE-ONETHIRD*tn*(rm*r1) + ONEFIFTH*et*(rm*r1*r1))*rs
+          vp = vp + ch*t
+          c1w = ch*(TWO/Glob_SqrtPi)*(r1*rs)
+          t5m = ONEFIFTH*(r1*rm)
+          t4  = c1w*(ONE+(et*r1-tn)*(r1*rm))
+          sigK = sigK + c1w*(ONEFIFTH*et*r1-ONETHIRD*tn)*(rm*rm)
+          sig1 = sig1 + c1w*t3m*ta
+          sig2 = sig2 + c1w*t3m*tb
+          sig5 = sig5 + c1w*t3m*tc
+          sig6 = sig6 + c1w*t3m*td
+          w1c = c1w*(t3m*tau3-t5m*ta)
+          w2c = c1w*(t3m*tau33-t5m*tb)
+          w5c = c1w*(t3m*tau333-t5m*tc)
+          w6c = c1w*(t3m*tau334-t5m*td)
+          pp1 = w2c*alv+w5c*alb
+          pp2 = w1c*alb+w6c*alv
+          pp3 = w2c*gav+w6c*gab
+          pp4 = w1c*gab+w5c*gav
+          cdg = cdg + t4                       !Cmat(a,a), (b,b) += t4; (a,b), (b,a) -= t4
+          sW(ig,li,cj) = -t4
+          dv1v = dv1v + sg*pp1                 !dv(a) += pp, dv(b) -= pp
+          dv2v = dv2v + sg*pp2
+          dv3v = dv3v + sg*pp3
+          dv4v = dv4v + sg*pp4
+          c = GG_PT + 5*(d-1)
+          sV(ig,li,c+1) = t4;  sV(ig,li,c+2) = pp1; sV(ig,li,c+3) = pp2
+          sV(ig,li,c+4) = pp3; sV(ig,li,c+5) = pp4
+        enddo
+        call syncwarp(gmask)
+        do d = 1, ND                           !the pairs (li-d, li) owned by lane li-d
+          cj = li - d
+          if (cj < 1) cj = cj + NN
+          if ((2*d == NN) .and. (cj > d)) cycle
+          c  = GG_PT + 5*(d-1)
+          t4 = sV(ig,cj,c+1)
+          cdg = cdg + t4
+          sW(ig,li,cj) = -t4
+          sg = ONE
+          if (li > cj) sg = -ONE
+          dv1v = dv1v + sg*sV(ig,cj,c+2)
+          dv2v = dv2v + sg*sV(ig,cj,c+3)
+          dv3v = dv3v + sg*sV(ig,cj,c+4)
+          dv4v = dv4v + sg*sV(ig,cj,c+5)
+        enddo
+        do c = 1, NN                           !own row of Cmat: written by this lane only
+          cmr(c) = 0.0_wp
+          if (c /= li) cmr(c) = sW(ig,li,c)
+        enddo
+        call syncwarp(gmask)                   !the other lanes have read the pair slots of sV
+        sRd(ig,li,6)  = vp
+        sRd(ig,li,7)  = sigK
+        sRd(ig,li,8)  = sig1
+        sRd(ig,li,9)  = sig2
+        sRd(ig,li,10) = sig5
+        sRd(ig,li,11) = sig6
+        sV(ig,li,DV1) = dv1v; sV(ig,li,DV2) = dv2v; sV(ig,li,DV3) = dv3v; sV(ig,li,DV4) = dv4v
+        call syncwarp(gmask)
+        Vkl = 0.0_wp; sigK = 0.0_wp; sig1 = 0.0_wp; sig2 = 0.0_wp; sig5 = 0.0_wp; sig6 = 0.0_wp
+        do i = 1, NN
+          Vkl  = Vkl  + sRd(ig,i,6)
+          sigK = sigK + sRd(ig,i,7)
+          sig1 = sig1 + sRd(ig,i,8)
+          sig2 = sig2 + sRd(ig,i,9)
+          sig5 = sig5 + sRd(ig,i,10)
+          sig6 = sig6 + sRd(ig,i,11)
+        enddo
+        Hkl = Tkl + Vkl
+        if (li == 1) then
+          accHt = accHt + wt*Hkl
+          accSt = accSt + wt*Skl
+        endif
+
+        !py = inv*dy with the rank-one sigma terms folded into puv, pub; u3 = Ak*inv*vl, u33
+        puvi = 0.0_wp; pubi = 0.0_wp; pvki = 0.0_wp; pwki = 0.0_wp
+        do c = 1, NN
+          puvi = puvi + rw(c)*sV(ig,c,DV1)
+          pubi = pubi + rw(c)*sV(ig,c,DV2)
+          pvki = pvki + rw(c)*sV(ig,c,DV3)
+          pwki = pwki + rw(c)*sV(ig,c,DV4)
+        enddo
+        sig1 = sig1 + sigK*tau3
+        sig2 = sig2 + sigK*tau33
+        sig5 = sig5 + sigK*tau333
+        sig6 = sig6 + sigK*tau334
+        puvi = puvi + sig2*vi + sig5*wi
+        pubi = pubi + sig1*wi + sig6*vi
+        t1 = 0.0_wp; t2 = 0.0_wp
+        do j = 1, NN
+          t1 = t1 + sAk(li,j)*sR(ig,j,s1)
+          t2 = t2 + sAk(li,j)*sR(ig,j,s2)
+        enddo
+        sV(ig,li,PUV) = puvi; sV(ig,li,PUB) = pubi; sV(ig,li,PVK) = pvki; sV(ig,li,PWK) = pwki
+        sV(ig,li,U3)  = t1;   sV(ig,li,U33) = t2
+        f4m  = FOUR*rm
+        f4hm = f4m*h*rm
+
+        do side = 1, 2
+          if ((side == 2) .and. (.not.gl)) exit
+          call syncwarp(gmask)               !u3/py visible; side 1's reads of sW/sV done
+          !q1..q4 (row li), as in MatrixElementsHSPerm_RG_2D
+          t1 = 0.0_wp; t2 = 0.0_wp; t3 = 0.0_wp; t4 = 0.0_wp
+          if (side == 1) then
+            do j = 1, NN
+              t1 = t1 + sAl(pli,pm(j))*sV(ig,j,KV)
+              t2 = t2 + sAl(pli,pm(j))*sV(ig,j,KW)
+              t3 = t3 + sAMl(pli,pm(j))*sV(ig,j,U3)
+              t4 = t4 + sAMl(pli,pm(j))*sV(ig,j,U33)
+            enddo
+          else
+            do j = 1, NN
+              t1 = t1 + sAMk(li,j)*sV(ig,j,U3)
+              t2 = t2 + sAMk(li,j)*sV(ig,j,U33)
+              t3 = t3 + sAk(li,j)*sV(ig,j,KV)
+              t4 = t4 + sAk(li,j)*sV(ig,j,KW)
+            enddo
+          endif
+          sV(ig,li,Q1) = t1; sV(ig,li,Q2) = t2; sV(ig,li,Q3) = t3; sV(ig,li,Q4) = t4
+          !row li of W = (12*X + Cmat)*R
+          do c = 1, NN
+            if (side == 1) then
+              t = 12.0_wp*sAMAl(pli,pm(c))
+            else
+              t = 12.0_wp*sAMAk(li,c)
+            endif
+            if (c == li) then
+              br(c) = t + cdg
+            else
+              br(c) = t + cmr(c)
+            endif
+          enddo
+          do j = 1, NN
+            t = 0.0_wp
+            do c = 1, NN
+              t = t + br(c)*sR(ig,c,j)
+            enddo
+            sW(ig,j,li) = t                  !transposed: the Z loop reads columns of W
+          enddo
+          call syncwarp(gmask)
+          u1i = 0.0_wp; u11i = 0.0_wp; u2i = 0.0_wp; u22i = 0.0_wp
+          do c = 1, NN
+            u1i  = u1i  + rw(c)*sV(ig,c,Q1)
+            u11i = u11i + rw(c)*sV(ig,c,Q2)
+            u2i  = u2i  + rw(c)*sV(ig,c,Q3)
+            u22i = u22i + rw(c)*sV(ig,c,Q4)
+          enddo
+          sV(ig,li,U1) = u1i; sV(ig,li,U11) = u11i; sV(ig,li,U2) = u2i; sV(ig,li,U22) = u22i
+          call syncwarp(gmask)
+          !Z entries (li, li+d mod nn), d = 0..nn/2; for even nn the d = nn/2 pairs once
+          do d = 0, ND
+            if ((2*d == NN) .and. (li > d)) cycle
+            cc = li + d
+            if (cc > NN) cc = cc - NN
+            t = 0.0_wp
+            do c = 1, NN
+              t = t + rw(c)*sW(ig,cc,c)
+            enddo
+            uj = sR(ig,cc,s1); bj = sR(ig,cc,s2); vj = sR(ig,cc,mk); wj = sR(ig,cc,mmk)
+            kll = bi*wj*tau3 + ui*vj*tau33 + ui*wj*tau333 + bi*vj*tau334 &
+                + bj*wi*tau3 + uj*vi*tau33 + uj*wi*tau333 + bj*vi*tau334
+            gg  = -bi*wj*tau2 - ui*vj*tau22 - ui*wj*tau223 - bi*vj*tau224 &
+                  -bj*wi*tau2 - uj*vi*tau22 - uj*wi*tau223 - bj*vi*tau224
+            tf  = THREE*sR(ig,cc,li) + kll*rm
+            if (side == 1) then
+              zz = tau33*(ui*sV(ig,cc,U1)+u1i*uj-u2i*vj-vi*sV(ig,cc,U2)) &
+                 + tau3*(bi*sV(ig,cc,U11)+u11i*bj-u22i*wj-wi*sV(ig,cc,U22)) &
+                 + tau333*(ui*sV(ig,cc,U11)+u11i*uj-u2i*wj-wi*sV(ig,cc,U2)) &
+                 + tau334*(bi*sV(ig,cc,U1)+u1i*bj-u22i*vj-vi*sV(ig,cc,U22))
+            else
+              zz = tau33*(u1i*vj+vi*sV(ig,cc,U1)-ui*sV(ig,cc,U2)-u2i*uj) &
+                 + tau3*(u11i*wj+wi*sV(ig,cc,U11)-bi*sV(ig,cc,U22)-u22i*bj) &
+                 + tau333*(u1i*wj+wi*sV(ig,cc,U1)-ui*sV(ig,cc,U22)-u22i*uj) &
+                 + tau334*(u11i*vj+vi*sV(ig,cc,U11)-bi*sV(ig,cc,U2)-u2i*bj)
+            endif
+            zz = t + f4hm*kll + f4m*(gg+zz) &
+               + puvi*uj + ui*sV(ig,cc,PUV) + pubi*bj + bi*sV(ig,cc,PUB) &
+               + pvki*vj + vi*sV(ig,cc,PVK) + pwki*wj + wi*sV(ig,cc,PWK)
+            if (side == 1) then
+              accH(d) = accH(d) + wt*(Skl*zz - Hkl*tf)
+              accS(d) = accS(d) - wt*Skl*tf
+            else
+              pc = sPm(ig,cc)
+              p  = PackedIndex_RG_2D(max(pli,pc), min(pli,pc))
+              sXl(ig,p)     = sXl(ig,p)     + wt*(Skl*zz - Hkl*tf)
+              sXl(ig,NNP+p) = sXl(ig,NNP+p) - wt*Skl*tf
+            endif
+          enddo
+        enddo
+      enddo
+
+      if (li == 1) then
+        istat = atomicadd(sH, accHt)
+        istat = atomicadd(sS, accSt)
+      endif
+      do d = 0, ND
+        if ((2*d == NN) .and. (li > d)) cycle
+        cc = li + d
+        if (cc > NN) cc = cc - NN
+        p = PackedIndex_RG_2D(max(li,cc), min(li,cc))
+        istat = atomicadd(sXk(p), accH(d))
+        istat = atomicadd(sXk(NNP+p), accS(d))
+      enddo
+    endif
+    call syncthreads()
+    if (gl) then
+      do q = tid, 2*NNP, blockDim%x
+        t = 0.0_wp
+        do i = 1, GG_NG
+          t = t + sXl(i,q)
+        enddo
+        sXb(q) = t
+      enddo
+      call syncthreads()
+    endif
+
+    if (tid==1) then
+      Hout(pair_idx)=sH; Sout(pair_idx)=sS
+    endif
+    do q = tid, 2*NNP, blockDim%x
+      Dkout((pair_idx-1)*2*NNP+q) = GradientEntryFromPacked_RG_2D(q, Lm(1,1,k0), sXk)
+      if (gl) then
+        Dlout((pair_idx-1)*2*NNP+q) = GradientEntryFromPacked_RG_2D(q, Lm(1,1,l0), sXb)
+      else
+        Dlout((pair_idx-1)*2*NNP+q) = 0.0_wp
+      endif
+    enddo
+  end subroutine me_perm_grad_grp_kernel
+
   !Host launcher for the gradient build. Same as above: resident basis and
   !constants, so only the chunk's pair list moves in and the results move out.
   subroutine cuf_compute_matelem_deriv_batch(Kmax, k_list, l_list, grad_l_flag, &
@@ -606,9 +1258,17 @@ contains
     call cuda_check(cudaMemcpy(d_gl, grad_l_flag, npairs), 'cuf_compute_matelem_deriv_batch: H2D grad flags')
 
     blk = min(nterms, CUF_BLK)
-    call me_grad_kernel<<<npairs, blk>>>(d_Lm, d_Am, d_im, d_imm, np, Kmax, d_k, d_l, d_gl, &
-        d_YHY, d_coeff, nterms, n, nprocs, procid, &
-        d_H, d_S, d_Dk, d_Dl)
+    if (Glob_YHYArePerms .and. (.not.grad_legacy)) then
+      call me_perm_grad_grp_kernel<<<npairs, GG_BLK>>>(d_Lm, d_Am, d_AMm, d_AMAm, d_im, d_imm, Kmax, &
+          d_k, d_l, d_gl, d_perm, d_coeff, nterms, nprocs, procid, d_H, d_S, d_Dk, d_Dl)
+    else if (Glob_YHYArePerms) then
+      call me_perm_grad_kernel<<<npairs, blk>>>(d_Lm, d_Am, d_AMm, d_AMAm, d_im, d_imm, np, Kmax, &
+          d_k, d_l, d_gl, d_perm, d_coeff, nterms, n, nprocs, procid, d_H, d_S, d_Dk, d_Dl)
+    else
+      call me_grad_kernel<<<npairs, blk>>>(d_Lm, d_Am, d_im, d_imm, np, Kmax, d_k, d_l, d_gl, &
+          d_YHY, d_coeff, nterms, n, nprocs, procid, &
+          d_H, d_S, d_Dk, d_Dl)
+    endif
     call cuda_check(cudaGetLastError(),      'cuf_compute_matelem_deriv_batch: grad kernel launch')
     call cuda_check(cudaDeviceSynchronize(), 'cuf_compute_matelem_deriv_batch: grad kernel execution')
 
@@ -656,11 +1316,12 @@ contains
     if (allocated(hB)) deallocate(hB)
     eig_cap_n=0; eig_cap_work=0
     !persistent matrix-element workspace
-    if (allocated(d_Lm))  deallocate(d_Lm, d_Am, d_im, d_imm)
+    if (allocated(d_Lm))  deallocate(d_Lm, d_Am, d_AMm, d_AMAm, d_par, d_im, d_imm)
+    if (allocated(d_perm)) deallocate(d_perm)
     if (allocated(d_YHY)) deallocate(d_YHY, d_coeff)
     if (allocated(d_k))   deallocate(d_k, d_l, d_gl, d_H, d_S)
     if (allocated(d_Dk))  deallocate(d_Dk, d_Dl)
-    if (allocated(Lh))    deallocate(Lh, Ah, im, imm)
+    if (allocated(im))    deallocate(im, imm)
     cap_basis=0; cap_pairs=0; cap_grad=0; cap_terms=0; consts_ready=.false.
     !method-I mirror
     if (la_created) then

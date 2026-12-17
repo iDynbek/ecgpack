@@ -1748,6 +1748,7 @@ contains
     if (Glob_ProcID==0) then
       write(*,'(1x,a,1x,i9)') 'Total number of terms in simplified Y^{+}Y operator:   ',Glob_NumYHYTerms
     endif
+    call SetYHYPermutations(.true.)
 
 !Print all independent Y operator matrices and coefficients
 !open(1,file='symterms_new.txt',status='replace')
@@ -1918,6 +1919,58 @@ contains
     deallocate(IdentParticleSet)
 
   end subroutine ProgramDataInit
+
+  subroutine SetYHYPermutations(Report)
+!Sets Glob_YHYArePerms and Glob_YHYPerm (see globvars) from the current Glob_YHYMatr
+!and Glob_MassMatrix. Every rank computes the same result from the same data.
+!Report=.true.: rank 0 prints which matrix-element form the H/S builds use.
+!A permutation that moves the reference particle (e.g. one of two identical nuclei
+!as particle 1) mixes pseudoparticle coordinates: its matrix has entries other than
+!0 and 1, and the general MatrixElementsHS_RG_0S is used for all terms.
+    logical,intent(in) :: Report
+    integer  :: n, t, i, j, a, cnt
+    logical  :: ok
+    logical,allocatable :: seen(:)
+    real(wp) :: v, mmax
+    n=Glob_n
+    if (allocated(Glob_YHYPerm)) deallocate(Glob_YHYPerm)
+    allocate(Glob_YHYPerm(n,Glob_NumYHYTerms), seen(n))
+    ok=.true.
+    mmax=maxval(abs(Glob_MassMatrix(1:n,1:n)))
+    do t=1,Glob_NumYHYTerms
+      seen(1:n)=.false.
+      do i=1,n
+        cnt=0; a=1
+        do j=1,n
+          v=Glob_YHYMatr(j,i,t)
+          if (v==ONE) then
+            cnt=cnt+1; a=j
+          elseif (v/=ZERO) then
+            ok=.false.
+          endif
+        enddo
+        if ((cnt/=1).or.seen(a)) ok=.false.
+        seen(a)=.true.
+        Glob_YHYPerm(i,t)=a
+      enddo
+      if (.not.ok) exit
+      do j=1,n
+        do i=1,n
+          if (abs(Glob_MassMatrix(Glob_YHYPerm(i,t),Glob_YHYPerm(j,t))-Glob_MassMatrix(i,j))>1.0E-14_wp*mmax) ok=.false.
+        enddo
+      enddo
+      if (.not.ok) exit
+    enddo
+    Glob_YHYArePerms=ok
+    deallocate(seen)
+    if (Report.and.(Glob_ProcID==0)) then
+      if (ok) then
+        write(*,'(1x,a)') 'Y^{+}Y terms are particle permutations: permutation-index matrix elements'
+      else
+        write(*,'(1x,a)') 'Y^{+}Y terms are not all plain permutations: general matrix elements'
+      endif
+    endif
+  end subroutine SetYHYPermutations
 
   subroutine GenerateTrialParam(nfun,x,k,method_used)
 !Subroutine GenerateTrialParam generates nonlinear
@@ -12880,6 +12933,7 @@ AreMomDensNeeded   = .false.
         k = k + 1
 
       enddo
+      call SetYHYPermutations(.false.)
 
 #ifdef USE_CUDA
       call gpu_terms_changed()   !the device still holds the old symmetry terms

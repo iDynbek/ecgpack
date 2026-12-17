@@ -157,7 +157,9 @@ contains
     real(wp) Skl5,Hkl5,Skl6,Hkl6,Skl7,Hkl7,Skl8,Hkl8
     real(wp) Vkl5,Tkl5,Vkl6,Tkl6,Vkl7,Tkl7,Vkl8,Tkl8
     real(wp) Ssum,Hsum
-    real(wp),allocatable :: Lh(:,:,:),Ah(:,:,:)
+    real(wp),allocatable :: Lh(:,:,:),Ah(:,:,:),AMh(:,:,:),AMAh(:,:,:)
+    real(wp)  Xk(2*Glob_np),Xl(2*Glob_np)   !permutation-form gradient sums
+    integer   iq
 !These arrays are not actually used but needed for proper calling
 !of subroutine MatrixElementsHS_RG_0S. Thus, one can set some small size
 !for them
@@ -176,6 +178,10 @@ contains
 #endif
     allocate(Lh(nn,nn,Nmax),Ah(nn,nn,Nmax))
     call PrecomputeMatrices_L_A(np,Nmax,Glob_NonlinParam(1:np,1:Nmax),Lh,Ah)
+    if (Glob_YHYArePerms) then
+      allocate(AMh(nn,nn,Nmax),AMAh(nn,nn,Nmax))
+      call PrecomputeMatrices_AM_AMA(Nmax,Ah,AMh,AMAh)
+    endif
     Glob_HklBuff1(1:nb)=ZERO
     Glob_SklBuff1(1:nb)=ZERO
     i=0
@@ -205,6 +211,12 @@ contains
 !                Skl=6*Skl1-6*Skl5
 !                Dk=6*Dk1-6*Dk5
 !                Dl=6*Dl1-6*Dl5
+            if (Glob_YHYArePerms) then
+              call MatrixElementsHSPerm_RG_2D(mk,mmk,ml,mml,Ah(1,1,k),Ah(1,1,l), &
+                                  AMh(1,1,k),AMh(1,1,l),AMAh(1,1,k),AMAh(1,1,l), &
+                                  Glob_YHYPerm(1,j),Glob_YHYCoeff(j),.false.,.false., &
+                                  Hsum,Ssum,Xk,Xl)
+            else
             call MatrixElementsHS_RG_2D(mk,mmk,ml,mml,Lh(1,1,k),Lh(1,1,l), &
                                   Ah(1,1,k),Ah(1,1,l), &
 #ifdef USE_CUDA
@@ -215,6 +227,7 @@ contains
                                   Hkl,Skl,Tkl,Vkl,Dk,Dl,.false.,.false.)
             Hsum=Hsum+Glob_YHYCoeff(j)*Hkl
             Ssum=Ssum+Glob_YHYCoeff(j)*Skl
+            endif
           endif
         enddo
         Glob_HklBuff1(i)=Hsum
@@ -300,7 +313,9 @@ contains
     real(wp) Vkl1,Tkl1,Vkl2,Tkl2,Vkl3,Tkl3,Vkl4,Tkl4,Vkl,Tkl
     real(wp) Vkl5,Tkl5,Vkl6,Tkl6,Vkl7,Tkl7,Vkl8,Tkl8
     real(wp) Ssum,Hsum
-    real(wp),allocatable :: Lh(:,:,:),Ah(:,:,:)
+    real(wp),allocatable :: Lh(:,:,:),Ah(:,:,:),AMh(:,:,:),AMAh(:,:,:)
+    real(wp)  Xk(2*Glob_np),Xl(2*Glob_np)   !permutation-form gradient sums
+    integer   iq
     real(wp) Dk(Glob_n*(Glob_n+1))
     real(wp) Dl(Glob_n*(Glob_n+1))
     real(wp) Dksum(Glob_n*(Glob_n+1))
@@ -336,6 +351,10 @@ contains
 
     allocate(Lh(nn,nn,Nmax),Ah(nn,nn,Nmax))
     call PrecomputeMatrices_L_A(np,Nmax,Glob_NonlinParam(1:np,1:Nmax),Lh,Ah)
+    if (Glob_YHYArePerms) then
+      allocate(AMh(nn,nn,Nmax),AMAh(nn,nn,Nmax))
+      call PrecomputeMatrices_AM_AMA(Nmax,Ah,AMh,AMAh)
+    endif
 
     Glob_HklBuff1(1:nb)=ZERO
     Glob_SklBuff1(1:nb)=ZERO
@@ -365,6 +384,10 @@ contains
         else
           grad_l=.false.
         endif
+        if (Glob_YHYArePerms) then
+          Xk(1:npt2)=ZERO
+          Xl(1:npt2)=ZERO
+        endif
         q=(i-1)*Glob_NumYHYTerms-1
         do j=1,Glob_NumYHYTerms
           if (mod(q+j,Glob_NumOfProcs)==Glob_ProcID) then
@@ -377,6 +400,12 @@ contains
 !                Skl=6*Skl1-6*Skl5
 !                Dk=6*Dk1-6*Dk5
 !                Dl=6*Dl1-6*Dl5
+            if (Glob_YHYArePerms) then
+              call MatrixElementsHSPerm_RG_2D(mk,mmk,ml,mml,Ah(1,1,k),Ah(1,1,l), &
+                                  AMh(1,1,k),AMh(1,1,l),AMAh(1,1,k),AMAh(1,1,l), &
+                                  Glob_YHYPerm(1,j),Glob_YHYCoeff(j),.true.,grad_l, &
+                                  Hsum,Ssum,Xk,Xl)
+            else
             call MatrixElementsHS_RG_2D(mk,mmk,ml,mml,Lh(1,1,k),Lh(1,1,l), &
                                   Ah(1,1,k),Ah(1,1,l), &
 #ifdef USE_CUDA
@@ -389,8 +418,20 @@ contains
             Ssum=Ssum+Glob_YHYCoeff(j)*Skl
             Dksum(1:npt2)=Dksum(1:npt2)+Glob_YHYCoeff(j)*Dk(1:npt2)
             if ((l>Glob_nfru).and.(l/=k)) Dlsum(1:npt2)=Dlsum(1:npt2)+Glob_YHYCoeff(j)*Dl(1:npt2)
+            endif
           endif
         enddo
+        if (Glob_YHYArePerms) then
+          !the permutation form sums the terms first; Lk (Ll) multiplies once per pair
+          do iq=1,npt2
+            Dksum(iq)=GradientEntryFromPacked_RG_2D(iq,Lh(1,1,k),Xk)
+          enddo
+          if (grad_l) then
+            do iq=1,npt2
+              Dlsum(iq)=GradientEntryFromPacked_RG_2D(iq,Lh(1,1,l),Xl)
+            enddo
+          endif
+        endif
         Glob_HklBuff1(i)=Hsum
         Glob_SklBuff1(i)=Ssum
         Glob_DkBuff1(1:npt2,i)=Dksum(1:npt2)

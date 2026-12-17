@@ -668,6 +668,403 @@ contains
 
   end subroutine MatrixElementsHS_RG_1P
 
+#ifdef USE_CUDA
+  attributes(host,device) &
+#endif
+  subroutine MatrixElementsHSPerm_RG_1P(m_k, m_l, Ak, Al, AMk, AMl, AMAk, AMAl, perm, coeff, &
+                                        grad_k, grad_l, Hsum, Ssum, Xk, Xl)
+!Fast form of MatrixElementsHS_RG_1P for one Y+Y term whose matrix P is a 0/1 permutation,
+!P(perm(i),i)=1, that leaves the mass matrix invariant, P'MP=M (Glob_YHYArePerms). It
+!ACCUMULATES the term instead of returning it:
+!   Hsum += coeff*Hkl,  Ssum += coeff*Skl
+!   grad_k: Xk += coeff*(packed lower triangles whose products with Lk give Dk)
+!   grad_l: Xl  likewise for Ll
+!so a pair's gradient is formed once, after its last term, by GradientEntryFromPacked_RG_1P
+!(Dk(q) for q=1..2*Glob_np from Lk and Xk; Dl from Ll and Xl). Xk(1:np) carries dH, Xk(np+1:2np) dS.
+!Same algebra as MatrixElementsHS_RG_1P, rearranged as in MatrixElementsHSPerm_RG_2P (the
+!L=1 case has one angular vector per side, so it is that routine without the second one):
+!  1. tAl = P'*Al*P is the lookup tAl(i,j) = Al(perm(i),perm(j)), copied once per term into
+!     PAl (likewise PAMl, and PAMAl if grad_k) so the n^3 loops read contiguous arrays;
+!     tvl = P'*e_ml = e_s1 with perm(s1) = m_l, so u = inv(tAkl)*tvl and tau3 are entries of
+!     R = inv(tAkl). tAkl, its Cholesky factor and R are bitwise those of the general form.
+!  2. inv(tAkl)*tAl*M = R*Y with Y = P'*(Al*M)*P (since PM = MP): one product with the
+!     precomputed per-function AMl = Al*M, never stored -- only tr(.*Ak) and row m_k are used.
+!  3. Gradient, one sandwich per side: 12*Fkl + inv*Cmat*inv = R*(12*P'*(Al*M*Al)*P + Cmat)*R
+!     (bra) and R*(12*Ak*M*Ak + Cmat)*R (ket), with the precomputed AMA = sym(A*M*A); the
+!     general form builds the ket side as 12*(M-K-K'+Fkl), a subtraction.
+!  4. The potential-energy loop also accumulates the weights of its gradient (no eta arrays);
+!     the -sigma*Ssym term is folded into the rank-one term of pv (pv - sigma*v).
+!  5. vech(Z*Lk) is linear in Z, and Lk is the same for every term of a pair: terms add
+!     coeff*(Skl*Z - Hkl*tF) (dH) and -coeff*Skl*tF (dS) to Xk, tF = 3*inv + Ssym/tau3, and
+!     Lk multiplies once per pair. Xl is accumulated in the ket frame,
+!     (P*X*P')(perm(i),perm(j)) = X(i,j).
+!Notation (MatrixElementsHS_RG_1P): u = inv_tAkltvl = R(:,s1), v = vkinv_tAkl = R(m_k,:),
+!kv = vkinv_tAkltAlM = row m_k of K.
+!Input:
+!   m_k, m_l             :: angular indices of the bra and ket (as in MatrixElementsHS_RG_1P)
+!   Ak, Al               :: Ak=Lk*Lk', Al=Ll*Ll' (PrecomputeMatrices_L_A)
+!   AMk, AMl, AMAk, AMAl :: A*M and sym(A*M*A) of both functions (PrecomputeMatrices_AM_AMA);
+!                           AMAk, AMAl and AMk are read only when gradients are requested
+!   perm                 :: Glob_YHYPerm(:,t) of this term
+!   coeff                :: Glob_YHYCoeff(t)
+!   grad_k, grad_l       :: gradient flags, as in MatrixElementsHS_RG_1P
+!In/out (accumulated, never reset here): Hsum, Ssum, Xk (if grad_k), Xl (if grad_l)
+    integer,parameter :: nn=Glob_n, np=Glob_np
+    integer,intent(in)     :: m_k, m_l
+    real(wp),intent(in)    :: Ak(nn,nn), Al(nn,nn), AMk(nn,nn), AMl(nn,nn), AMAk(nn,nn), AMAl(nn,nn)
+    integer,intent(in)     :: perm(nn)
+    real(wp),intent(in)    :: coeff
+    logical,intent(in)     :: grad_k, grad_l
+    real(wp),intent(inout) :: Hsum, Ssum, Xk(2*np), Xl(2*np)
+    !Keep the workaround bound runtime even though Glob_n is a parameter (NVHPC).
+    integer,volatile :: nv
+    integer  :: i, j, c, s1, p, side
+    logical  :: grad
+    real(wp) :: W(nn,nn), R(nn,nn), Cm(nn,nn)
+    real(wp) :: PAl(nn,nn), PAMl(nn,nn), PAMAl(nn,nn)
+    real(wp) :: kv(nn), row(nn), u3(nn), dv1(nn), dv2(nn), puv(nn), rv(nn)
+    real(wp) :: u1(nn), u2(nn), q1(nn), q3(nn)
+    real(wp) :: t, t1, t2, det, Skl, Hkl, Tkl, Vkl, tq, tau1, tau2, tau3
+    real(wp) :: e1, se1, eta, c1w, t3m, sigma, f4m, f4hm, t4
+    real(wp) :: ui, vi, uj, vj, sv, tf, zz
+
+    grad = grad_k .or. grad_l
+    nv = nn
+    !ket angular vector after the permutation: tvl = e_s1
+    s1 = 1
+    do i = 1, nn
+      if (perm(i) == m_l) s1 = i
+    enddo
+    !ket matrices in the bra frame: PAl = P'*Al*P, PAMl = P'*AMl*P, PAMAl = P'*AMAl*P
+    do j = 1, nn
+      do i = 1, nn
+        PAl(i,j)  = Al(perm(i),perm(j))
+        PAMl(i,j) = AMl(perm(i),perm(j))
+      enddo
+    enddo
+    if (grad_k) then
+      do j = 1, nn
+        do i = 1, nn
+          PAMAl(i,j) = AMAl(perm(i),perm(j))
+        enddo
+      enddo
+    endif
+
+    !Cholesky factor of tAkl = Ak + P'*Al*P (lower triangle of W) and det(tAkl)
+    det = ONE
+    do i = 1, nn
+      do j = i, nn
+        t = Ak(i,j) + PAl(i,j)
+        do c = i-1, 1, -1
+          t = t - W(i,c)*W(j,c)
+        enddo
+        if (i == j) then
+          W(i,i) = sqrt(t)
+          det = det*t
+        else
+          W(j,i) = t/W(i,i)
+        endif
+      enddo
+    enddo
+    !inverse of the factor (lower triangle of W), then R = inv(tAkl)
+    do i = 1, nn
+      W(i,i) = ONE/W(i,i)
+      do j = i+1, nn
+        t = ZERO
+        do c = i, j-1
+          t = t - W(j,c)*W(c,i)
+        enddo
+        W(j,i) = t/W(j,j)
+      enddo
+    enddo
+    do i = 1, nn
+      do j = i, nn
+        t = ZERO
+        do c = j, nn
+          t = t + W(c,i)*W(c,j)
+        enddo
+        R(i,j) = t
+        R(j,i) = t
+      enddo
+    enddo
+
+    !u = R(:,s1), v = R(m_k,:)
+    tau3 = R(m_k,s1)
+    t    = det*sqrt(det)
+    Skl  = Glob_PiRaised3n2*tau3/(TWO*t)
+
+    !K = inv*tAl*M = R*Y, Y = PAMl; only tr(K*Ak) and row m_k (kv) are needed
+    tau1 = ZERO
+    do i = 1, nn
+      do j = 1, nn
+        t = ZERO
+        do c = 1, nn
+          t = t + R(i,c)*PAMl(c,j)
+        enddo
+        row(j) = t
+      enddo
+      t = ZERO
+      do c = 1, nn
+        t = t + row(c)*Ak(c,i)
+      enddo
+      tau1 = tau1 + t
+      if (i == m_k) then
+        do j = 1, nn
+          kv(j) = row(j)
+        enddo
+      endif
+    enddo
+    !tau2 = kv'*Ak*u
+    tau2 = ZERO
+    do i = 1, nn
+      t1 = ZERO
+      do j = 1, nv
+        t1 = t1 + kv(j)*Ak(j,i)
+      enddo
+      tau2 = tau2 + t1*R(i,s1)
+    enddo
+    Tkl = Skl*(SIX*tau1 + FOUR*tau2/tau3)
+
+    !potential energy, fused with the weights of its gradient (eta quantities never stored)
+    if (grad) then
+      do j = 1, nn
+        do i = 1, nn
+          Cm(i,j) = ZERO
+        enddo
+        dv1(j) = ZERO; dv2(j) = ZERO
+      enddo
+      sigma = ZERO
+      t3m = ONETHIRD/tau3
+    endif
+    Vkl = ZERO
+    tq  = Skl*(TWO/Glob_SqrtPi)
+    do i = 1, nn
+      e1  = R(i,i)
+      se1 = sqrt(e1)
+      vi  = R(m_k,i); ui = R(i,s1)
+      eta = vi*ui
+      Vkl = Vkl + Glob_ScaledPseudoChargeMatrix(i,0)*(tq*(ONE-eta/(THREE*e1*tau3))/se1)
+      if (grad) then
+        c1w = Glob_ScaledPseudoChargeMatrix(i,0)*(TWO/Glob_SqrtPi)/(e1*se1)
+        Cm(i,i) = Cm(i,i) + c1w*(ONE-eta/(e1*tau3))
+        t = c1w*t3m
+        dv1(i) = dv1(i) + t*vi
+        dv2(i) = dv2(i) + t*ui
+        sigma  = sigma + t*eta/tau3
+      endif
+    enddo
+    do i = 1, nn
+      do j = i+1, nn
+        e1  = R(i,i)+R(j,j)-R(j,i)-R(j,i)
+        se1 = sqrt(e1)
+        vi  = R(m_k,i)-R(m_k,j)
+        ui  = R(i,s1)-R(j,s1)
+        eta = vi*ui
+        Vkl = Vkl + Glob_ScaledPseudoChargeMatrix(i,j)*(tq*(ONE-eta/(THREE*e1*tau3))/se1)
+        if (grad) then
+          c1w = Glob_ScaledPseudoChargeMatrix(i,j)*(TWO/Glob_SqrtPi)/(e1*se1)
+          t4  = c1w*(ONE-eta/(e1*tau3))
+          Cm(i,i) = Cm(i,i) + t4
+          Cm(j,j) = Cm(j,j) + t4
+          Cm(j,i) = Cm(j,i) - t4
+          Cm(i,j) = Cm(i,j) - t4
+          t = c1w*t3m
+          dv1(i) = dv1(i) + t*vi
+          dv1(j) = dv1(j) - t*vi
+          dv2(i) = dv2(i) + t*ui
+          dv2(j) = dv2(j) - t*ui
+          sigma  = sigma + t*eta/tau3
+        endif
+      enddo
+    enddo
+    Hkl = Tkl + Vkl
+    Hsum = Hsum + coeff*Hkl
+    Ssum = Ssum + coeff*Skl
+    if (.not.grad) return
+
+    !puv = inv*dv1 - sigma*v, rv = inv*dv2; u3 = Ak*u (both sides)
+    do i = 1, nn
+      t1 = ZERO; t2 = ZERO
+      do c = 1, nn
+        t1 = t1 + R(c,i)*dv1(c)
+        t2 = t2 + R(c,i)*dv2(c)
+      enddo
+      puv(i) = t1 - sigma*R(m_k,i); rv(i) = t2
+    enddo
+    do i = 1, nn
+      t1 = ZERO
+      do j = 1, nn
+        t1 = t1 + Ak(i,j)*R(j,s1)
+      enddo
+      u3(i) = t1
+    enddo
+    f4m  = FOUR/tau3
+    f4hm = f4m*tau2/tau3
+
+    do side = 1, 2
+      if ((side == 1) .and. (.not.grad_k)) cycle
+      if ((side == 2) .and. (.not.grad_l)) cycle
+      !side 1 (bra): u1 = inv*tAl*kv, u2 = K*u3
+      !side 2 (ket): u1 = inv*Ak*M*u3, u2 = inv*Ak*kv
+      do c = 1, nn
+        t1 = ZERO; t2 = ZERO
+        if (side == 1) then
+          do j = 1, nn
+            t1 = t1 + PAl(c,j)*kv(j)
+            t2 = t2 + PAMl(c,j)*u3(j)
+          enddo
+        else
+          do j = 1, nn
+            t1 = t1 + AMk(c,j)*u3(j)
+            t2 = t2 + Ak(c,j)*kv(j)
+          enddo
+        endif
+        q1(c) = t1; q3(c) = t2
+      enddo
+      do i = 1, nn
+        t1 = ZERO; t2 = ZERO
+        do c = 1, nn
+          t1 = t1 + R(i,c)*q1(c)
+          t2 = t2 + R(i,c)*q3(c)
+        enddo
+        u1(i) = t1; u2(i) = t2
+      enddo
+      !W = (12*X + Cmat)*R with X = P'*(Al*M*Al)*P (side 1) or Ak*M*Ak (side 2)
+      do j = 1, nn
+        do i = 1, nn
+          t = ZERO
+          if (side == 1) then
+            do c = 1, nn
+              t = t + (12.0_wp*PAMAl(i,c) + Cm(i,c))*R(c,j)
+            enddo
+          else
+            do c = 1, nn
+              t = t + (12.0_wp*AMAk(i,c) + Cm(i,c))*R(c,j)
+            enddo
+          endif
+          W(i,j) = t
+        enddo
+      enddo
+      !lower triangle of Z = R*W + (4*tau2/tau3^2)*Ssym + (4/tau3)*(rank-two u terms)
+      !                    + puv*u' + u*puv' + rv*v' + v*rv'
+      do j = 1, nn
+        do i = j, nn
+          t = ZERO
+          do c = 1, nn
+            t = t + R(i,c)*W(c,j)
+          enddo
+          ui = R(i,s1); vi = R(m_k,i)
+          uj = R(j,s1); vj = R(m_k,j)
+          sv = ui*vj + vi*uj
+          tf = THREE*R(j,i) + sv/tau3
+          if (side == 1) then
+            zz = ui*u1(j) + u1(i)*uj - u2(i)*vj - vi*u2(j)
+          else
+            zz = u1(i)*vj + vi*u1(j) - ui*u2(j) - u2(i)*uj
+          endif
+          zz = t + f4hm*sv + f4m*zz &
+             + puv(i)*uj + ui*puv(j) + rv(i)*vj + vi*rv(j)
+          if (side == 1) then
+            p = PackedIndex_RG_1P(i, j)
+            Xk(p)    = Xk(p)    + coeff*(Skl*zz - Hkl*tf)
+            Xk(np+p) = Xk(np+p) - coeff*Skl*tf
+          else
+            p = PackedIndex_RG_1P(max(perm(i),perm(j)), min(perm(i),perm(j)))
+            Xl(p)    = Xl(p)    + coeff*(Skl*zz - Hkl*tf)
+            Xl(np+p) = Xl(np+p) - coeff*Skl*tf
+          endif
+        enddo
+      enddo
+    enddo
+  end subroutine MatrixElementsHSPerm_RG_1P
+
+#ifdef USE_CUDA
+  attributes(host,device) &
+#endif
+  integer function PackedIndex_RG_1P(i, j)
+!Position of element (i,j), i >= j, of an n x n lower triangle packed column by column.
+    integer,intent(in) :: i, j
+    PackedIndex_RG_1P = (j-1)*Glob_n - ((j-1)*(j-2))/2 + (i-j+1)
+  end function PackedIndex_RG_1P
+
+#ifdef USE_CUDA
+  attributes(host,device) &
+#endif
+  real(wp) function GradientEntryFromPacked_RG_1P(q, L, X)
+!Entry q (1..2*Glob_np) of Dk = (dHkl/dvechLk, dSkl/dvechLk) of a pair, from the packed sums X
+!that MatrixElementsHSPerm_RG_1P accumulated over the pair's terms and L = Lk (Dl: Ll and Xl).
+!Entry q of each half belongs to vech position (i, j>=i), in the order of the loops of
+!MatrixElementsHS_RG_1P, and is sum_{c>=i} X(c,j)*L(c,i) (X symmetric, from its lower triangle).
+    integer,parameter :: nn=Glob_n, np=Glob_np
+    integer,intent(in)  :: q
+    real(wp),intent(in) :: L(nn,nn), X(2*np)
+    integer  :: base, qq, i, j, c
+    real(wp) :: t
+    base = 0; qq = q
+    if (q > np) then
+      base = np; qq = q - np
+    endif
+    i = 1
+    do while (qq > nn-i+1)
+      qq = qq - (nn-i+1); i = i + 1
+    enddo
+    j = i + qq - 1
+    t = ZERO
+    do c = i, nn
+      t = t + X(base + PackedIndex_RG_1P(max(c,j), min(c,j)))*L(c,i)
+    enddo
+    GradientEntryFromPacked_RG_1P = t
+  end function GradientEntryFromPacked_RG_1P
+
+  subroutine PrecomputeMatrices_AM_AMA(Nmax, Ak, AMk, AMAk)
+!A*M and sym(A*M*A) of all basis functions (inputs of MatrixElementsHSPerm_RG_1P),
+!from the Ak of PrecomputeMatrices_L_A.
+    integer,parameter    :: nn=Glob_n
+    integer,intent(in)   :: Nmax
+    real(wp),intent(in)  :: Ak(nn,nn,Nmax)
+    real(wp),intent(out) :: AMk(nn,nn,Nmax), AMAk(nn,nn,Nmax)
+    integer :: f
+    do f=1,Nmax
+      call PrecomputeFunction_AM_AMA(Ak(1,1,f), AMk(1,1,f), AMAk(1,1,f))
+    enddo
+  end subroutine PrecomputeMatrices_AM_AMA
+
+#ifdef USE_CUDA
+  attributes(host,device) &
+#endif
+  subroutine PrecomputeFunction_AM_AMA(A, AM, AMA)
+!AM = A*M and AMA = (X+X')/2 with X = A*M*A, M = Glob_MassMatrix, for ONE basis function.
+!Called on the host (PrecomputeMatrices_AM_AMA) and, in CUDA builds, on the device.
+    integer,parameter    :: nn=Glob_n
+    real(wp),intent(in)  :: A(nn,nn)
+    real(wp),intent(out) :: AM(nn,nn), AMA(nn,nn)
+    real(wp) :: X(nn,nn), t
+    integer  :: i, j, k
+    do j=1,nn
+      do i=1,nn
+        t=ZERO
+        do k=1,nn
+          t=t+A(i,k)*Glob_MassMatrix(k,j)
+        enddo
+        AM(i,j)=t
+      enddo
+    enddo
+    do j=1,nn
+      do i=1,nn
+        t=ZERO
+        do k=1,nn
+          t=t+AM(i,k)*A(k,j)
+        enddo
+        X(i,j)=t
+      enddo
+    enddo
+    do j=1,nn
+      do i=1,nn
+        AMA(i,j)=ONEHALF*(X(i,j)+X(j,i))
+      enddo
+    enddo
+  end subroutine PrecomputeFunction_AM_AMA
+
   subroutine PrecomputeMatrices_L_A(np, Nmax, NonlinParam, Lk, Ak)
 !This subroutine precomputes the Lk and Ak=Lk*Lk' matrices for all basis functions, so that
 !the matrix elements can be computed faster without having to recompute these matrices each time.
