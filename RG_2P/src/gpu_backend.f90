@@ -743,10 +743,10 @@ contains
   !went to L2. Here a GROUP of nn lanes evaluates one term: lane i owns row i of every n x n
   !matrix, the per-term matrices and vectors the lanes exchange live in shared memory (no
   !dynamically indexed private arrays), and a lane keeps only its own rows in registers.
-  !Algebra is that of MatrixElementsHSPerm_RG_2P (see its comments). L, inv(L) and R are formed
-  !in the same operation order (bitwise equal to the host's up to FMA contraction). Rounded
-  !differently: the sums over the lanes of a group (tau1.., Vkl, the sigma weights, Cmat and dv
-  !accumulation order), the potential-energy divisions (replaced by 1/m and 1/e1 products), and
+  !Algebra is that of MatrixElementsHSPerm_RG_2P (see its comments), except that R = inv(tAkl)
+  !comes from a Gauss-Jordan elimination (the host: Cholesky, triangular inverse, product).
+  !Also rounded differently: the sums over the lanes of a group (tau1.., Vkl, the sigma weights,
+  !Cmat and dv accumulation order), the potential-energy divisions (1/m and 1/e1 products), and
   !the off-diagonal Z entries (formed from whichever row the lane owns).
   !Layout: block = GG_BLK threads = GG_NW warps; each warp holds GG_GPW groups of nn lanes (the
   !remaining 32 mod nn lanes idle in the term loop). Groups take the pair's terms (those of this
@@ -768,8 +768,9 @@ contains
     real(wp), shared :: sAk(NN,NN), sAl(NN,NN), sAMk(NN,NN), sAMl(NN,NN), sAMAk(NN,NN), sAMAl(NN,NN)
     real(wp), shared :: sCh(0:NN,0:NN)
     !per group (first index; GG_GP is odd so the groups of a warp fall in different banks)
-    real(wp), shared :: sR(GG_GP,NN,NN)       !inv(L) (columns), then R = inv(tAkl)
-    real(wp), shared :: sW(GG_GP,NN,NN)       !Cholesky factor L, then W = (12X+Cmat)*R
+    real(wp), shared :: sR(GG_GP,NN,NN)       !R = inv(tAkl)
+    real(wp), shared :: sW(GG_GP,NN,NN)       !Cmat rows, then W' = ((12X+Cmat)*R)'
+    real(wp), shared :: sPv(GG_GP,NN,2)       !Gauss-Jordan pivot row (double-buffered)
     real(wp), shared :: sV(GG_GP,NN,GG_NV)    !per-term vectors, one entry per lane
     real(wp), shared :: sRd(GG_GP,NN,GG_NR)   !per-lane partial sums
     real(wp), shared :: sXl(GG_GP,2*NNP)      !Xl of the group (ket frame)
@@ -781,17 +782,17 @@ contains
     integer, parameter :: KV=1, KW=2, DV1=3, DV2=4, DV3=5, DV4=6, PUV=7, PUB=8, PVK=9, PWK=10, &
                           U3=11, U33=12, Q1=13, Q2=14, Q3=15, Q4=16, U1=17, U11=18, U2=19, U22=20
     integer  :: tid, pair_idx, k0, l0, mk, mmk, ml, mml, qbase, j0, nown, nit, it, o, jt
-    integer  :: lw, wid, gw, li, ig, gmask, q, ir, ic, i, j, c, d, cc, cj, side, s1, s2, pli, pc, p, istat
+    integer  :: lw, wid, gw, li, ig, gmask, q, ir, ic, i, j, k, kb, c, d, cc, cj, side, s1, s2, pli, pc, p, istat
     logical  :: gl, active
     integer  :: pm(NN)
-    real(wp) :: wt, t, t1, t2, t3, t4, td_, dg, det, lic, m, Skl, Hkl, Tkl, Vkl, h, tq
+    real(wp) :: wt, t, t1, t2, t3, t4, det, m, Skl, Hkl, Tkl, Vkl, h, tq
     real(wp) :: tau1, tau2, tau22, tau223, tau224, tau3, tau33, tau333, tau334
     real(wp) :: ui, bi, vi, wi, uj, bj, vj, wj, rii, e1, se1, alv, alb, gav, gab
     real(wp) :: ta, tb, tc, td, et, tn, c1w, t5m, t3m, ch, w1c, w2c, w5c, w6c, f4m, f4hm
     real(wp) :: sigK, sig1, sig2, sig5, sig6, vp, dv1v, dv2v, dv3v, dv4v, cdg
     real(wp) :: rm, r1, rs, sg, pp1, pp2, pp3, pp4
     real(wp) :: puvi, pubi, pvki, pwki, u1i, u11i, u2i, u22i, kll, gg, tf, zz
-    real(wp) :: tar(NN), lw_(NN), xv(NN), rw(NN), kr(NN), cmr(NN), br(NN)
+    real(wp) :: rw(NN), kr(NN), cmr(NN), br(NN), pv, rp, sc, fr
     real(wp) :: accHt, accSt, accH(0:ND), accS(0:ND)
 
     tid      = threadIdx%x
@@ -860,55 +861,44 @@ contains
           if (pm(c) == mml) s2 = c
         enddo
 
-        !Cholesky factor of tAkl = Ak + P'*Al*P, row li in lw_, published to sW; det(tAkl)
+        !R = inv(tAkl), tAkl = Ak + P'*Al*P, by Gauss-Jordan elimination in place: lane li holds row
+        !li (rw); step k publishes the pivot row (double-buffered in sPv, so one syncwarp per step)
+        !and every lane eliminates column k from its row. tAkl is SPD, so no pivoting is needed and
+        !det(tAkl) is the product of the pivots. R is symmetrized at the end ((R+R')/2): the code
+        !below reads R(i,j) and R(j,i) interchangeably.
         do c = 1, NN
-          tar(c) = sAk(li,c) + sAl(pli,pm(c))
+          rw(c) = sAk(li,c) + sAl(pli,pm(c))
         enddo
         det = ONE
-        do i = 1, NN
-          td_ = sAk(i,i) + sAl(pm(i),pm(i))
-          t   = tar(i)
-          do c = i-1, 1, -1
-            lic = sW(ig,i,c)
-            td_ = td_ - lic*lic
-            t   = t - lic*lw_(c)
-          enddo
-          dg  = sqrt(td_)
-          det = det*td_
-          if (li == i) then
-            lw_(i) = dg
-          else if (li > i) then
-            lw_(i) = t/dg
-          else
-            lw_(i) = 0.0_wp
-          endif
-          sW(ig,li,i) = lw_(i)
-          call syncwarp(gmask)
-        enddo
-        !column li of inv(L), published to sR(:,:,li); then row li of R = inv(L)'*inv(L)
-        do j = 1, NN
-          xv(j) = 0.0_wp
-          if (j == li) xv(j) = ONE/sW(ig,j,j)
-          if (j > li) then
-            t = 0.0_wp
-            do c = 1, j-1
-              if (c >= li) t = t - sW(ig,j,c)*xv(c)
+        do k = 1, NN
+          kb = 2 - mod(k,2)
+          if (li == k) then
+            do c = 1, NN
+              sPv(ig,c,kb) = rw(c)
             enddo
-            xv(j) = t/sW(ig,j,j)
           endif
+          call syncwarp(gmask)
+          pv  = sPv(ig,k,kb)
+          det = det*pv
+          rp  = ONE/pv
+          if (li == k) then
+            sc = rp; fr = 0.0_wp; t = rp
+          else
+            sc = ONE; fr = rw(k)*rp; t = -rw(k)*rp
+          endif
+          do c = 1, NN
+            rw(c) = sc*rw(c) - fr*sPv(ig,c,kb)
+          enddo
+          rw(k) = t
         enddo
         do c = 1, NN
-          sR(ig,c,li) = xv(c)
+          sR(ig,li,c) = rw(c)
         enddo
         call syncwarp(gmask)
-        do j = 1, NN
-          t = 0.0_wp
-          do c = j, NN
-            if (c >= li) t = t + xv(c)*sR(ig,c,j)
-          enddo
-          rw(j) = t
+        do c = 1, NN
+          if (c /= li) rw(c) = ONEHALF*(rw(c) + sR(ig,c,li))
         enddo
-        call syncwarp(gmask)                 !everyone has read inv(L)
+        call syncwarp(gmask)                 !everyone has read the unsymmetrized rows
         do c = 1, NN
           sR(ig,li,c) = rw(c)
         enddo
@@ -921,7 +911,7 @@ contains
         m   = tau3*tau33 - tau333*tau334
         t   = FOUR*det*sqrt(det)
         Skl = Glob_PiRaised3n2*m/t
-        vi = sR(ig,mk,li); wi = sR(ig,mmk,li); ui = sR(ig,li,s1); bi = sR(ig,li,s2)
+        vi = sR(ig,li,mk); wi = sR(ig,li,mmk); ui = sR(ig,li,s1); bi = sR(ig,li,s2)
 
         !row li of K = R*Y, Y(c,j) = (Al*M)(perm(c),perm(j)); tau1 = tr(K*Ak); rows m_k, mm_k kept
         do j = 1, NN
@@ -1016,8 +1006,8 @@ contains
           endif
           e1  = e1 - sR(ig,cj,li) - sR(ig,cj,li)
           se1 = sqrt(e1); r1 = ONE/e1; rs = se1*r1
-          alv = sg*(vi - sR(ig,mk,cj))
-          alb = sg*(wi - sR(ig,mmk,cj))
+          alv = sg*(vi - sR(ig,cj,mk))
+          alb = sg*(wi - sR(ig,cj,mmk))
           gav = sg*(ui - sR(ig,cj,s1))
           gab = sg*(bi - sR(ig,cj,s2))
           ta = alv*gav; tb = alb*gab; tc = alv*gab; td = alb*gav
@@ -1158,7 +1148,7 @@ contains
             do c = 1, NN
               t = t + br(c)*sR(ig,c,j)
             enddo
-            sW(ig,li,j) = t
+            sW(ig,j,li) = t                  !transposed: the Z loop reads columns of W
           enddo
           call syncwarp(gmask)
           u1i = 0.0_wp; u11i = 0.0_wp; u2i = 0.0_wp; u22i = 0.0_wp
@@ -1177,9 +1167,9 @@ contains
             if (cc > NN) cc = cc - NN
             t = 0.0_wp
             do c = 1, NN
-              t = t + rw(c)*sW(ig,c,cc)
+              t = t + rw(c)*sW(ig,cc,c)
             enddo
-            uj = sR(ig,cc,s1); bj = sR(ig,cc,s2); vj = sR(ig,mk,cc); wj = sR(ig,mmk,cc)
+            uj = sR(ig,cc,s1); bj = sR(ig,cc,s2); vj = sR(ig,cc,mk); wj = sR(ig,cc,mmk)
             kll = bi*wj*tau3 + ui*vj*tau33 - ui*wj*tau333 - bi*vj*tau334 &
                 + bj*wi*tau3 + uj*vi*tau33 - uj*wi*tau333 - bj*vi*tau334
             gg  = -bi*wj*tau2 - ui*vj*tau22 + ui*wj*tau223 + bi*vj*tau224 &
