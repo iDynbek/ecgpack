@@ -796,7 +796,9 @@ contains
 !The values equal those of MatrixElementsHS_RG_2P to rounding (random tests: <= 3e-14 relative;
 !Skl bitwise). The same algebra, rearranged so that no product with P is ever formed and no
 !nearly equal quantities are subtracted:
-!  1. tAl = P'*Al*P is the lookup tAl(i,j) = Al(perm(i),perm(j)); vl = P'*e_ml = e_s1 with
+!  1. tAl = P'*Al*P is the lookup tAl(i,j) = Al(perm(i),perm(j)), copied once per term into
+!     PAl (likewise PAMl, and PAMAl if grad_k) so the n^3 loops below read contiguous arrays
+!     (indirect reads there cost ~10% on Zen4 CPUs and ~15% on the GPU); vl = P'*e_ml = e_s1 with
 !     perm(s1) = m_l (bl likewise), so inv(tAkl)*vl and the tau quantities are entries of
 !     R = inv(tAkl). tAkl, its Cholesky factor and R are bitwise those of the general form.
 !  2. inv(tAkl)*tAl*M = R*Y with Y = P'*(Al*M)*P (since PM = MP): one product with the
@@ -831,6 +833,7 @@ contains
     integer  :: i, j, c, s1, s2, p, side
     logical  :: grad
     real(wp) :: W(nn,nn), R(nn,nn), Cm(nn,nn)
+    real(wp) :: PAl(nn,nn), PAMl(nn,nn), PAMAl(nn,nn)
     real(wp) :: kv(nn), kw(nn), row(nn), u3(nn), u33(nn)
     real(wp) :: dvuv(nn), dvub(nn), dvvk(nn), dvwk(nn), puv(nn), pub(nn), pvk(nn), pwk(nn)
     real(wp) :: u1(nn), u11(nn), u2(nn), u22(nn), q1(nn), q2(nn), q3(nn), q4(nn)
@@ -848,12 +851,26 @@ contains
       if (perm(i) == m_l)  s1 = i
       if (perm(i) == mm_l) s2 = i
     enddo
+    !ket matrices in the bra frame: PAl = P'*Al*P, PAMl = P'*AMl*P, PAMAl = P'*AMAl*P
+    do j = 1, nn
+      do i = 1, nn
+        PAl(i,j)  = Al(perm(i),perm(j))
+        PAMl(i,j) = AMl(perm(i),perm(j))
+      enddo
+    enddo
+    if (grad_k) then
+      do j = 1, nn
+        do i = 1, nn
+          PAMAl(i,j) = AMAl(perm(i),perm(j))
+        enddo
+      enddo
+    endif
 
     !Cholesky factor of tAkl = Ak + P'*Al*P (lower triangle of W) and det(tAkl)
     det = ONE
     do i = 1, nn
       do j = i, nn
-        t = Ak(i,j) + Al(perm(i),perm(j))
+        t = Ak(i,j) + PAl(i,j)
         do c = i-1, 1, -1
           t = t - W(i,c)*W(j,c)
         enddo
@@ -896,13 +913,13 @@ contains
     t   = FOUR*det*sqrt(det)
     Skl = Glob_PiRaised3n2*m/t
 
-    !K = inv*tAl*M = R*Y, Y(c,j) = (Al*M)(perm(c),perm(j)); only tr(K*Ak) and rows m_k, mm_k are needed
+    !K = inv*tAl*M = R*Y, Y = PAMl = P'*(Al*M)*P; only tr(K*Ak) and rows m_k, mm_k are needed
     tau1 = ZERO
     do i = 1, nn
       do j = 1, nn
         t = ZERO
         do c = 1, nn
-          t = t + R(i,c)*AMl(perm(c),perm(j))
+          t = t + R(i,c)*PAMl(c,j)
         enddo
         row(j) = t
       enddo
@@ -1070,10 +1087,10 @@ contains
         t1 = ZERO; t2 = ZERO; t3 = ZERO; t4 = ZERO
         if (side == 1) then
           do j = 1, nn
-            t1 = t1 + Al(perm(c),perm(j))*kv(j)
-            t2 = t2 + Al(perm(c),perm(j))*kw(j)
-            t3 = t3 + AMl(perm(c),perm(j))*u3(j)
-            t4 = t4 + AMl(perm(c),perm(j))*u33(j)
+            t1 = t1 + PAl(c,j)*kv(j)
+            t2 = t2 + PAl(c,j)*kw(j)
+            t3 = t3 + PAMl(c,j)*u3(j)
+            t4 = t4 + PAMl(c,j)*u33(j)
           enddo
         else
           do j = 1, nn
@@ -1101,7 +1118,7 @@ contains
           t = ZERO
           if (side == 1) then
             do c = 1, nn
-              t = t + (12.0_wp*AMAl(perm(i),perm(c)) + Cm(i,c))*R(c,j)
+              t = t + (12.0_wp*PAMAl(i,c) + Cm(i,c))*R(c,j)
             enddo
           else
             do c = 1, nn
