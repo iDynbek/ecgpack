@@ -7,7 +7,7 @@ module workproc
   use linalg
 #ifdef USE_CUDA
   use gpu_backend, only: gpu_eig_active, gpu_dsygvx, gpu_la_active, gpu_la_check, &
-                         gpu_la_invalidate, gpu_gsepiis
+                         gpu_la_invalidate, gpu_gsepiis, gpu_terms_changed
 #endif
   use qrlinalg, only: qr_real_state,QR_SUCCESS,QR_ERR_INVALID_ARGUMENT, &
     QR_ERR_ALLOCATION,QR_ERR_SINGULAR,QR_ERR_INVALID_STATE, &
@@ -13631,6 +13631,10 @@ contains
         k = k + 1
 
       enddo
+
+#ifdef USE_CUDA
+      call gpu_terms_changed()   !the device still holds the old symmetry terms
+#endif
 
       allocate(diagS(cbs))
       diagS = ZERO

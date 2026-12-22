@@ -6,7 +6,7 @@ module workproc
   use matelem
   use linalg
 #ifdef USE_CUDA
-  use gpu_backend, only: gpu_eig_active, gpu_zhegvx
+  use gpu_backend, only: gpu_eig_active, gpu_zhegvx, gpu_terms_changed
 #endif
   use qrlinalg, only: qr_complex_state,QR_SUCCESS,QR_ERR_INVALID_ARGUMENT, &
     QR_ERR_ALLOCATION,QR_ERR_SINGULAR,QR_ERR_INVALID_STATE, &
@@ -12896,6 +12896,10 @@ AreMomDensNeeded   = .false.
         k = k + 1
 
       enddo
+
+#ifdef USE_CUDA
+      call gpu_terms_changed()   !the device still holds the old symmetry terms
+#endif
 
       allocate(diagS(cbs))
       diagS = ZERO

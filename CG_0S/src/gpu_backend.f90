@@ -31,6 +31,7 @@ module gpu_backend
   public :: gpu_active            !.true. => use the CUDA ME backend      (matform)
   public :: gpu_build_HS          !energy matrix-element build            (matform)
   public :: gpu_build_HS_deriv    !energy+gradient matrix-element build   (matform)
+  public :: gpu_terms_changed     !re-upload the Y+Y terms at next build  (workproc)
 
   logical, save :: use_me    = .false.   !ECG_GPU=1
   logical, save :: use_eig   = .false.   !ECG_GPU_EIG=1
@@ -197,11 +198,18 @@ contains
     gpu_eig_active = use_eig .and. ctx_ready
   end function gpu_eig_active
 
+  subroutine gpu_terms_changed()
+  !Call after changing Glob_YHYMatr/Glob_YHYCoeff: the next build re-uploads them.
+  !stage_constants cannot see a change that keeps the number of terms, and method
+  !Q would then mix host rows (new coefficients) with device rows (old ones).
+    consts_ready = .false.
+  end subroutine gpu_terms_changed
+
   subroutine stage_constants()
   !Upload the per-run invariants: the Y+Y permutation matrices and their
   !coefficients (both real in CG_0S as well). Mass and scaled charge use shared
-  !managed module arrays. The term count is remembered because the symmetry
-  !block can be rebuilt mid-run, which would make the staged copy the wrong size.
+  !managed module arrays. They are staged once and again after
+  !gpu_terms_changed (ExpectationValues rebuilds the symmetry block mid-run).
     integer :: n, nterms
     n = Glob_n; nterms = Glob_NumYHYTerms
     if (consts_ready .and. (cap_terms == nterms)) return
