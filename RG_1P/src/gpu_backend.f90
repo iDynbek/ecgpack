@@ -32,11 +32,13 @@ module gpu_backend
   public :: gpu_gsepiis           !GPU drop-in for linalg's GSEPIIS       (workproc)
 
   logical, save :: use_me    = .false.   !ECG_GPU=1
-  logical, save :: use_eig   = .false.   !ECG_GPU_EIG=1
-  logical, save :: use_la    = .false.   !ECG_GPU_LA=1: method-I eigensolve (GSEPIIS) on the GPU
+  !Solver switches: ECG_GPU=1 alone lets the program decide per solve (GPU_AUTO)
+  integer, parameter :: GPU_OFF=0, GPU_AUTO=1, GPU_ON=2
+  integer, parameter :: EIG_MIN_K = 200  !GPU_AUTO: smallest basis for the GPU method-G solve
+  integer, save :: eig_mode = GPU_OFF    !method-G eigensolve (cuSOLVER); ECG_GPU_EIG=0/1 overrides
+  integer, parameter :: LA_MIN_K = 700   !GPU_AUTO: smallest basis for the GPU method-I solve
+  integer, save :: la_mode = GPU_OFF     !method-I eigensolve (GSEPIIS); ECG_GPU_LA=0/1 overrides
   logical, save :: la_check  = .false.   !ECG_GPU_LA_CHECK=1: verify the mirror and shadow the host solve
-  logical, save :: la_cublas = .false.   !ECG_GPU_LA_CUBLAS=1: cuBLAS symv/trsv, row-by-row LDLTF
-  logical, save :: grad_legacy = .false. !ECG_GPU_GRAD_LEGACY=1: one-thread-per-term gradient kernel
   integer, save :: batch_cap = 16384     !ECG_GPU_BATCH: max pairs per GPU call
   logical, save :: ctx_ready = .false.   !device context successfully initialised
 
@@ -99,7 +101,7 @@ module gpu_backend
   integer,  device, allocatable, save :: la_err(:)
   real(wp), allocatable, save         :: la_hbuf(:)
   integer, parameter :: LA_RED = 256     !threads of the single-block reduction kernel (power of 2)
-  !method-I kernels (ECG_GPU_LA_CUBLAS unset)
+  !method-I kernels
   integer, parameter :: LA_NB   = 64     !rows per block (trsv, blocked LDLTF), tile size (symv)
   integer, parameter :: LA_SYCH = 16     !row tiles per symv work item
   integer, parameter :: LA_XCH  = 4      !tiles of x staged per shared-memory refill (trsv)
@@ -203,50 +205,44 @@ contains
   !ALLREDUCEs would deadlock/mismatch). Bring up the device context if enabled.
   !Called once, collectively, at startup.
     character(64) :: val
+    character(24) :: txt
     integer       :: ios, tmp, local_rank, allok
     logical       :: ok
     if (Glob_ProcID==0) then
       call get_environment_variable('ECG_GPU', val, status=ios)
       use_me  = (ios==0) .and. (val(1:1)=='1')
-      call get_environment_variable('ECG_GPU_EIG', val, status=ios)
-      use_eig = (ios==0) .and. (val(1:1)=='1')
-      if (use_eig) use_me = .true.
+      eig_mode = switch_mode('ECG_GPU_EIG', merge(GPU_AUTO, GPU_OFF, use_me))
+      if (eig_mode == GPU_ON) use_me = .true.
       call get_environment_variable('ECG_GPU_BATCH', val, status=ios)
       if (ios==0) then
         read(val,*,iostat=ios) tmp
         if ((ios==0).and.(tmp>0)) batch_cap = tmp
       endif
-      call get_environment_variable('ECG_GPU_LA', val, status=ios)
-      use_la = (ios==0).and.(val(1:1)=='1')
+      la_mode = switch_mode('ECG_GPU_LA', merge(GPU_AUTO, GPU_OFF, use_me))
       call get_environment_variable('ECG_GPU_LA_CHECK', val, status=ios)
       la_check = (ios==0).and.(val(1:1)=='1')
-      call get_environment_variable('ECG_GPU_LA_CUBLAS', val, status=ios)
-      la_cublas = (ios==0).and.(val(1:1)=='1')
-      call get_environment_variable('ECG_GPU_GRAD_LEGACY', val, status=ios)
-      grad_legacy = (ios==0).and.(val(1:1)=='1')
-      if (use_la.and.(Glob_NumOfProcs>1)) then
+      if ((la_mode /= GPU_OFF).and.(Glob_NumOfProcs>1)) then
         !The host method-I routines take MPI-parallel branches at np>1; the GPU
         !solve is written for the single-rank case only.
-        write(*,'(1x,a)') '  ECG_GPU_LA ignored: it needs exactly 1 MPI process'
-        use_la = .false.
+        write(*,'(1x,a)') '  method-I solve stays on the CPU: the GPU solver needs exactly 1 MPI process'
+        la_mode = GPU_OFF
       endif
-      if (.not.use_la) la_check = .false.
+      if (la_mode == GPU_OFF) la_check = .false.
       write(*,'(1x,a)')             '---------------- GPU backend ----------------'
-      write(*,'(1x,a,l1,a,i0,a,l1)') '  ME on GPU=',use_me,'   batch=',batch_cap,'   legacy grad=',grad_legacy
+      write(*,'(1x,a,l1,a,i0)')     '  ME on GPU=',use_me,'   batch=',batch_cap
       if (.not.use_me) write(*,'(1x,a)') '  (GPU disabled: matrix elements run on CPU)'
-      write(*,'(1x,a,l1)')          '  eig on GPU=',use_eig
-      write(*,'(1x,a,l1,a,l1,a,l1)') '  method-I solve on GPU=',use_la,'   check=',la_check, &
-                                    '   cublas=',la_cublas
+      txt = mode_text(eig_mode, EIG_MIN_K)
+      write(*,'(1x,a,a)')           '  method-G solve on GPU=',trim(txt)
+      txt = mode_text(la_mode, LA_MIN_K)
+      write(*,'(1x,a,a,a,l1)')      '  method-I solve on GPU=',trim(txt),'   check=',la_check
       write(*,'(1x,a)')             '---------------------------------------------'
     endif
-    call MPI_BCAST(use_eig,    1, MPI_LOGICAL, 0, MPI_COMM_WORLD, Glob_MPIErrCode)
+    call MPI_BCAST(eig_mode,   1, MPI_INTEGER, 0, MPI_COMM_WORLD, Glob_MPIErrCode)
     call MPI_BCAST(use_me,     1, MPI_LOGICAL, 0, MPI_COMM_WORLD, Glob_MPIErrCode)
     call MPI_BCAST(batch_cap,  1, MPI_INTEGER, 0, MPI_COMM_WORLD, Glob_MPIErrCode)
-    call MPI_BCAST(use_la,     1, MPI_LOGICAL, 0, MPI_COMM_WORLD, Glob_MPIErrCode)
+    call MPI_BCAST(la_mode,    1, MPI_INTEGER, 0, MPI_COMM_WORLD, Glob_MPIErrCode)
     call MPI_BCAST(la_check,   1, MPI_LOGICAL, 0, MPI_COMM_WORLD, Glob_MPIErrCode)
-    call MPI_BCAST(la_cublas,  1, MPI_LOGICAL, 0, MPI_COMM_WORLD, Glob_MPIErrCode)
-    call MPI_BCAST(grad_legacy,1, MPI_LOGICAL, 0, MPI_COMM_WORLD, Glob_MPIErrCode)
-    if (.not.(use_me.or.use_la)) return
+    if ((.not.use_me).and.(la_mode == GPU_OFF)) return
 
     !Bring up the device context on every rank, then agree COLLECTIVELY: if ANY
     !rank failed to acquire a GPU, abort everywhere. Never let some ranks run the
@@ -279,12 +275,116 @@ contains
     gpu_active = use_me
   end function gpu_active
 
-  logical function gpu_eig_active()
-    gpu_eig_active = use_eig .and. ctx_ready
+  integer function switch_mode(name, default_mode)
+  !Mode of a solver switch: ECG_GPU_...=1 forces the GPU, any other value forces
+  !the CPU, and an unset (or empty) variable gives default_mode.
+    character(*), intent(in) :: name
+    integer, intent(in)      :: default_mode
+    character(64) :: val
+    integer       :: ios
+    call get_environment_variable(name, val, status=ios)
+    if ((ios/=0).or.(len_trim(val)==0)) then
+      switch_mode = default_mode
+    else if (val(1:1)=='1') then
+      switch_mode = GPU_ON
+    else
+      switch_mode = GPU_OFF
+    endif
+  end function switch_mode
+
+  character(24) function mode_text(mode, kmin)
+  !Banner text of a solver switch.
+    integer, intent(in) :: mode, kmin
+    select case (mode)
+    case (GPU_ON)   ; mode_text = 'T'
+    case (GPU_AUTO) ; write(mode_text,'(a,i0,a)') 'auto (K>=',kmin,')'
+    case default    ; mode_text = 'F'
+    end select
+  end function mode_text
+
+  logical function memory_fits(bytes, held)
+  !.true. if a workspace of this many bytes fits on the device. held: bytes that
+  !are freed before it is allocated. 512 MB stay free for the matrix elements.
+    real(8), intent(in) :: bytes, held
+    integer(kind=cuda_count_kind) :: free, total
+    memory_fits = .false.
+    if (cudaMemGetInfo(free, total) /= cudaSuccess) return
+    memory_fits = (bytes + 512.0d0*1024.0d0**2 <= real(free,8) + held)
+  end function memory_fits
+
+  subroutine report_solver(letter, state, last, n)
+  !Print which solver is used, only when that changes. Called on rank 0.
+    character(1), intent(in) :: letter
+    integer, intent(in)      :: state, n    !state: 1 GPU, 2 CPU (small basis), 3 CPU (memory)
+    integer, intent(inout)   :: last
+    if (state == last) return
+    last = state
+    select case (state)
+    case (1) ; write(*,'(1x,a,a,a,i0,a)') 'Method-',letter,' solve: GPU (K=',n,')'
+    case (2) ; write(*,'(1x,a,a,a,i0,a)') 'Method-',letter,' solve: CPU (K=',n,', too small to gain from the GPU)'
+    case (3) ; write(*,'(1x,a,a,a,i0,a)') 'Method-',letter,' solve: CPU (K=',n,', not enough free GPU memory)'
+    end select
+  end subroutine report_solver
+
+  logical function gpu_eig_active(n, spectrum)
+  !.true. if this method-G solve of size n goes to the GPU. Called on rank 0 only.
+  !spectrum (optional, .true.): the caller also prints the other eigenvalues, which
+  !the GPU solver does not compute, so only an explicit ECG_GPU_EIG=1 uses it there.
+    integer, intent(in) :: n
+    logical, intent(in), optional :: spectrum
+    logical, save :: fits = .false.
+    integer, save :: n_checked = -1, last = 0
+    integer :: state
+    gpu_eig_active = (eig_mode /= GPU_OFF) .and. ctx_ready
+    if (.not.gpu_eig_active) return
+    if (present(spectrum)) then
+      if (spectrum) then
+        gpu_eig_active = (eig_mode == GPU_ON)   !no report: the caller is in mid-line
+        return
+      endif
+    endif
+    state = 1
+    if (eig_mode == GPU_AUTO) then
+      if (n < EIG_MIN_K) then
+        state = 2
+      else
+        if (n /= n_checked) then
+          !two matrices and the cuSOLVER workspace
+          fits = memory_fits(48.0d0*real(n,8)**2, 16.0d0*real(eig_cap_n,8)**2)
+          n_checked = n
+        endif
+        if (.not.fits) state = 3
+      endif
+      gpu_eig_active = (state == 1)
+    endif
+    call report_solver('G', state, last, n)
   end function gpu_eig_active
 
-  logical function gpu_la_active()
-    gpu_la_active = use_la .and. ctx_ready
+  logical function gpu_la_active(n, ld)
+  !.true. if this method-I solve of size n (leading dimension ld) goes to the GPU.
+  !May change from one solve to the next: the host arrays are complete after every
+  !GPU solve, and SolveGSEPIIS invalidates the mirror after every host solve.
+    integer, intent(in) :: n, ld
+    logical, save :: fits = .false.
+    integer, save :: ld_checked = -1, last = 0
+    integer :: state
+    gpu_la_active = (la_mode /= GPU_OFF) .and. ctx_ready
+    if (.not.gpu_la_active) return
+    state = 1
+    if (la_mode == GPU_AUTO) then
+      if (n < LA_MIN_K) then
+        state = 2
+      else
+        if (ld /= ld_checked) then
+          !three ld x ld matrices plus about 2% of kernel scratch (la_prepare)
+          fits = memory_fits(24.5d0*real(ld,8)**2, 24.0d0*real(max(la_ld,0),8)**2)
+          ld_checked = ld
+        endif
+        if (.not.fits) state = 3
+      endif
+      gpu_la_active = (state == 1)
+    endif
+    call report_solver('I', state, last, n)
   end function gpu_la_active
 
   logical function gpu_la_check()
@@ -674,69 +774,7 @@ contains
     endif
   end subroutine me_perm_energy_kernel
 
-  attributes(global) subroutine me_perm_grad_kernel(Lm, Am, AMm, AMAm, im, imm, np, Kmax, &
-      k_list, l_list, grad_l_flag, perm, YHYCoeff, nterms, n, nprocs, procid, &
-      Hout, Sout, Dkout, Dlout)
-    integer, value   :: np, Kmax, nterms, n, nprocs, procid
-    real(wp)         :: Lm(n,n,Kmax), Am(n,n,Kmax), AMm(n,n,Kmax), AMAm(n,n,Kmax)
-    integer          :: im(*), imm(*), k_list(*), l_list(*), grad_l_flag(*), perm(n,*)
-    real(wp)         :: YHYCoeff(*)
-    real(wp)         :: Hout(*), Sout(*), Dkout(*), Dlout(*)   !Dk/Dl slabs (2*np,npairs) flattened
-    real(wp), shared :: sh_H, sh_S
-    real(wp), shared :: sh_Xk(2*NNP), sh_Xl(2*NNP)
-    integer  :: pair_idx, j, qbase, k0, l0, istat, q, npt2, nthr
-    real(wp) :: accH, accS, Xk(2*NNP), Xl(2*NNP)
-    logical  :: gl
-
-    pair_idx = blockIdx%x
-    nthr     = blockDim%x
-    npt2     = 2*np
-    if (threadIdx%x==1) then
-      sh_H=0.0_wp; sh_S=0.0_wp
-    endif
-    do q=threadIdx%x,npt2,nthr
-      sh_Xk(q)=0.0_wp; sh_Xl(q)=0.0_wp
-    enddo
-    call syncthreads()
-
-    qbase = (pair_idx-1)*nterms - 1
-    k0    = k_list(pair_idx)
-    l0    = l_list(pair_idx)
-    gl    = (grad_l_flag(pair_idx)==1)
-    accH = 0.0_wp; accS = 0.0_wp
-    do q=1,npt2
-      Xk(q)=0.0_wp; Xl(q)=0.0_wp
-    enddo
-    do j = threadIdx%x, nterms, nthr
-      if (mod(qbase+j, nprocs) == procid) then
-        call MatrixElementsHSPerm_RG_1P(im(k0), im(l0), Am(1,1,k0), Am(1,1,l0), &
-            AMm(1,1,k0), AMm(1,1,l0), AMAm(1,1,k0), AMAm(1,1,l0), perm(1,j), YHYCoeff(j), &
-            .true., gl, accH, accS, Xk, Xl)
-      endif
-    enddo
-    istat = atomicadd(sh_H, accH)
-    istat = atomicadd(sh_S, accS)
-    do q=1,npt2
-      istat = atomicadd(sh_Xk(q), Xk(q))
-      if (gl) istat = atomicadd(sh_Xl(q), Xl(q))
-    enddo
-    call syncthreads()
-
-    if (threadIdx%x==1) then
-      Hout(pair_idx)=sh_H; Sout(pair_idx)=sh_S
-    endif
-    do q=threadIdx%x,npt2,nthr
-      Dkout((pair_idx-1)*npt2+q) = GradientEntryFromPacked_RG_1P(q, Lm(1,1,k0), sh_Xk)
-      if (gl) then
-        Dlout((pair_idx-1)*npt2+q) = GradientEntryFromPacked_RG_1P(q, Lm(1,1,l0), sh_Xl)
-      else
-        Dlout((pair_idx-1)*npt2+q) = 0.0_wp
-      endif
-    enddo
-  end subroutine me_perm_grad_kernel
-
-  !Cooperative permutation-form gradient kernel (default for Glob_YHYArePerms; the per-thread
-  !me_perm_grad_kernel above stays selectable with ECG_GPU_GRAD_LEGACY=1).
+  !Cooperative permutation-form gradient kernel (used when Glob_YHYArePerms).
   !WHY: one thread per term keeps R, Cm, W and the 2*2*np gradient accumulators in private
   !arrays; they do not fit in registers and sit in local memory (L2 traffic). Here a GROUP of
   !nn lanes evaluates one term: lane i owns row i of every n x n matrix, the per-term matrices
@@ -755,7 +793,7 @@ contains
   !Gradient sums: Xk entry (i,i+d mod nn), d=0..nn/2, is a register of lane i (same slot for
   !every term); Xl is accumulated in the ket frame, whose packed index depends on the term, in a
   !per-group shared slab (the nn lanes of a group always hit distinct entries). Both are reduced
-  !over the block once, after the last term; the gradient is then formed as in the legacy kernel.
+  !over the block once, after the last term; the gradient is then formed by GradientEntryFromPacked_RG_1P.
   attributes(global) subroutine me_perm_grad_grp_kernel(Lm, Am, AMm, AMAm, im, imm, Kmax, &
       k_list, l_list, grad_l_flag, perm, YHYCoeff, nterms, nprocs, procid, &
       Hout, Sout, Dkout, Dlout)
@@ -1168,12 +1206,9 @@ contains
     call cuda_check(cudaMemcpy(d_gl, grad_l_flag, npairs), 'cuf_compute_matelem_deriv_batch: H2D grad flags')
 
     blk = min(nterms, CUF_BLK)
-    if (Glob_YHYArePerms .and. (.not.grad_legacy)) then
+    if (Glob_YHYArePerms) then
       call me_perm_grad_grp_kernel<<<npairs, GG_BLK>>>(d_Lm, d_Am, d_AMm, d_AMAm, d_im, d_imm, Kmax, &
           d_k, d_l, d_gl, d_perm, d_coeff, nterms, nprocs, procid, d_H, d_S, d_Dk, d_Dl)
-    else if (Glob_YHYArePerms) then
-      call me_perm_grad_kernel<<<npairs, blk>>>(d_Lm, d_Am, d_AMm, d_AMAm, d_im, d_imm, np, Kmax, &
-          d_k, d_l, d_gl, d_perm, d_coeff, nterms, n, nprocs, procid, d_H, d_S, d_Dk, d_Dl)
     else
       call me_grad_kernel<<<npairs, blk>>>(d_Lm, d_Am, d_im, d_imm, np, Kmax, d_k, d_l, d_gl, &
           d_YHY, d_coeff, nterms, n, nprocs, procid, &
@@ -1434,7 +1469,7 @@ contains
   end subroutine vmul_kernel
 
   ! --------------------------------------------------------------------------
-  !  Method-I kernels (default; ECG_GPU_LA_CUBLAS=1 selects the cuBLAS path)
+  !  Method-I kernels
   !  One sweep over a K x K triangle is the unit of cost: cuBLAS dsymv/dtrsv
   !  stream it at ~1/3 of HBM bandwidth (H100: ~1.1 of 3.1 TB/s). These read
   !  each element once at 1.4-2.3 TB/s, and the first factorization of a step
@@ -1968,7 +2003,7 @@ contains
   !  MTMVL   dsymv on the lower triangle of B
   !  LDLTS   dtrsv(U'), x*invD, dtrsv(U)
   !  VMMTMV  dsymv + ddot (lower triangles of B and M)
-  !Unless ECG_GPU_LA_CUBLAS=1, LDLTF of >= LA_NB rows runs blocked (la_blk_factor),
+  !LDLTF of >= LA_NB rows runs blocked (la_blk_factor),
   !and the dtrsv/dsymv sweeps and the vector tail run in this module's kernels.
     integer  :: k,n,nM,nB,MaxIter,SpecifNorm,NumIter,ErrorCode
     real(wp) :: M(nM,*),invD(*),B(nB,*),v(*),w(*),x(*)
@@ -2023,14 +2058,14 @@ contains
     !LA_NB rows (la_blk_factor: same factor, BLAS-3 rounding order)
     herr(1)=0
     call cuda_check(cudaMemcpy(la_err, herr, 1), 'gpu_gsepiis: H2D err')
-    if ((.not.la_cublas) .and. (n-k1+1 >= LA_NB)) then
+    if ((n-k1+1 >= LA_NB)) then
       call la_blk_factor(k1, n, nM)
     else
       do i = k1, n
         im = i-1
         if (im > 0) then
           call blas_check(cublasDcopy_v2(la_hdl, im, la_M(i,1), nM, la_M(1,i), 1), 'LDLTF dcopy')
-          if ((.not.la_cublas) .and. (i == k1) .and. (im >= LA_NB)) then
+          if ((i == k1) .and. (im >= LA_NB)) then
             call la_trsv(la_L, nM, im, la_M(1,i), 0)   !rows < k1: inverses current
           else
             call blas_check(cublasDtrsv_v2(la_hdl, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, CUBLAS_DIAG_UNIT, &
@@ -2054,7 +2089,7 @@ contains
     endif
 
     !inverse iteration
-    fast = (.not.la_cublas) .and. (n >= LA_NB)
+    fast = (n >= LA_NB)
     itmax = MaxIter
     notconverged=.true.
     do while ((notconverged).and.(NumIter<itmax))
@@ -2120,7 +2155,7 @@ contains
     !Rayleigh quotient: t1=x'Bx, t2=x'(H-lambda S)x. The last iteration solved
     !M*x = w/tlast (w = B*v), so x'Mx = x'w/tlast without another sweep over
     !M. Both forms carry rounding of order eps*|M|*|x|^2 in t2.
-    if ((.not.la_cublas) .and. (n >= LA_NB)) then
+    if ((n >= LA_NB)) then
       call la_symv(la_B, nM, n, la_x, la_t)
     else
       call blas_check(cublasDsymv_v2(la_hdl, CUBLAS_FILL_MODE_LOWER, n, 1.0_wp, la_B, nM, &

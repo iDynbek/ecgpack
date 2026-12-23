@@ -3923,7 +3923,7 @@ CONTAINS
       IF (Glob_LocalWorkMode .OR. (Glob_ProcID == 0)) THEN
 
 #ifdef USE_CUDA
-        IF (gpu_eig_active()) THEN
+        IF (gpu_eig_active(Nmax)) THEN
           CALL gpu_dsygvx(0, Nmax, Glob_H, Glob_HSLeadDim, Glob_S, Glob_HSLeadDim, &
                           Glob_WhichEigenvalue, EVs(1), Z, ErrorCode)
         ELSE
@@ -4080,7 +4080,7 @@ CONTAINS
       IF (Glob_LocalWorkMode .OR. (Glob_ProcID == 0)) THEN
 
 #ifdef USE_CUDA
-        IF (gpu_eig_active()) THEN
+        IF (gpu_eig_active(Nmax)) THEN
           CALL gpu_dsygvx(1, Nmax, Glob_H, Glob_HSLeadDim, Glob_S, Glob_HSLeadDim, &
                           Glob_WhichEigenvalue, EVs(1), Glob_c, ErrorCode)
         ELSE
@@ -4267,7 +4267,7 @@ CONTAINS
       IF (Glob_LocalWorkMode .OR. (Glob_ProcID == 0)) THEN
 
 #ifdef USE_CUDA
-        IF (gpu_eig_active()) THEN
+        IF (gpu_eig_active(nfa)) THEN
           CALL gpu_dsygvx(1, nfa, Glob_H, Glob_HSLeadDim, Glob_S, Glob_HSLeadDim, &
                           Glob_WhichEigenvalue, EVs(1), Glob_c, ErrorCode)
         ELSE
@@ -19123,7 +19123,7 @@ CONTAINS
       IF (Glob_ProcID == 0) THEN
         IF (Verbose >= 2) WRITE(*, '(1x,a29)', ADVANCE='no') 'Solving eigenvalue problem...'
 #ifdef USE_CUDA
-        IF (gpu_eig_active()) THEN
+        IF (gpu_eig_active(cbs, .true.)) THEN
           CALL gpu_dsygvx(1, cbs, Glob_H, Glob_HSLeadDim, Glob_S, Glob_HSLeadDim, &
                           Glob_WhichEigenvalue, Evalue, Glob_c, ErrorCode)
           NumOfEigvalsFound = 0  ! only the selected eigenpair was requested

@@ -34,7 +34,10 @@ module gpu_backend
   public :: gpu_terms_changed     !re-upload the Y+Y terms at next build  (workproc)
 
   logical, save :: use_me    = .false.   !ECG_GPU=1
-  logical, save :: use_eig   = .false.   !ECG_GPU_EIG=1
+  !Solver switches: ECG_GPU=1 alone lets the program decide per solve (GPU_AUTO)
+  integer, parameter :: GPU_OFF=0, GPU_AUTO=1, GPU_ON=2
+  integer, parameter :: EIG_MIN_K = 200  !GPU_AUTO: smallest basis for the GPU method-G solve
+  integer, save :: eig_mode = GPU_OFF    !method-G eigensolve (cuSOLVER); ECG_GPU_EIG=0/1 overrides
   integer, save :: batch_cap = 16384     !ECG_GPU_BATCH: max pairs per GPU call
   logical, save :: ctx_ready = .false.   !device context successfully initialised
 
@@ -141,14 +144,14 @@ contains
   !ALLREDUCEs would deadlock/mismatch). Bring up the device context if enabled.
   !Called once, collectively, at startup.
     character(64) :: val
+    character(24) :: txt
     integer       :: ios, tmp, local_rank, allok
     logical       :: ok
     if (Glob_ProcID==0) then
       call get_environment_variable('ECG_GPU', val, status=ios)
       use_me  = (ios==0) .and. (val(1:1)=='1')
-      call get_environment_variable('ECG_GPU_EIG', val, status=ios)
-      use_eig = (ios==0) .and. (val(1:1)=='1')
-      if (use_eig) use_me = .true.
+      eig_mode = switch_mode('ECG_GPU_EIG', merge(GPU_AUTO, GPU_OFF, use_me))
+      if (eig_mode == GPU_ON) use_me = .true.
       call get_environment_variable('ECG_GPU_BATCH', val, status=ios)
       if (ios==0) then
         read(val,*,iostat=ios) tmp
@@ -157,10 +160,11 @@ contains
       write(*,'(1x,a)')             '---------------- GPU backend ----------------'
       write(*,'(1x,a,l1,a,i0)')     '  ME on GPU=',use_me,'   batch=',batch_cap
       if (.not.use_me) write(*,'(1x,a)') '  (GPU disabled: matrix elements run on CPU)'
-      write(*,'(1x,a,l1)')          '  eig on GPU=',use_eig
+      txt = mode_text(eig_mode, EIG_MIN_K)
+      write(*,'(1x,a,a)')           '  method-G solve on GPU=',trim(txt)
       write(*,'(1x,a)')             '---------------------------------------------'
     endif
-    call MPI_BCAST(use_eig,    1, MPI_LOGICAL, 0, MPI_COMM_WORLD, Glob_MPIErrCode)
+    call MPI_BCAST(eig_mode,   1, MPI_INTEGER, 0, MPI_COMM_WORLD, Glob_MPIErrCode)
     call MPI_BCAST(use_me,     1, MPI_LOGICAL, 0, MPI_COMM_WORLD, Glob_MPIErrCode)
     call MPI_BCAST(batch_cap,  1, MPI_INTEGER, 0, MPI_COMM_WORLD, Glob_MPIErrCode)
     if (.not.use_me) return
@@ -194,8 +198,89 @@ contains
     gpu_active = use_me
   end function gpu_active
 
-  logical function gpu_eig_active()
-    gpu_eig_active = use_eig .and. ctx_ready
+  integer function switch_mode(name, default_mode)
+  !Mode of a solver switch: ECG_GPU_...=1 forces the GPU, any other value forces
+  !the CPU, and an unset (or empty) variable gives default_mode.
+    character(*), intent(in) :: name
+    integer, intent(in)      :: default_mode
+    character(64) :: val
+    integer       :: ios
+    call get_environment_variable(name, val, status=ios)
+    if ((ios/=0).or.(len_trim(val)==0)) then
+      switch_mode = default_mode
+    else if (val(1:1)=='1') then
+      switch_mode = GPU_ON
+    else
+      switch_mode = GPU_OFF
+    endif
+  end function switch_mode
+
+  character(24) function mode_text(mode, kmin)
+  !Banner text of a solver switch.
+    integer, intent(in) :: mode, kmin
+    select case (mode)
+    case (GPU_ON)   ; mode_text = 'T'
+    case (GPU_AUTO) ; write(mode_text,'(a,i0,a)') 'auto (K>=',kmin,')'
+    case default    ; mode_text = 'F'
+    end select
+  end function mode_text
+
+  logical function memory_fits(bytes, held)
+  !.true. if a workspace of this many bytes fits on the device. held: bytes that
+  !are freed before it is allocated. 512 MB stay free for the matrix elements.
+    real(8), intent(in) :: bytes, held
+    integer(kind=cuda_count_kind) :: free, total
+    memory_fits = .false.
+    if (cudaMemGetInfo(free, total) /= cudaSuccess) return
+    memory_fits = (bytes + 512.0d0*1024.0d0**2 <= real(free,8) + held)
+  end function memory_fits
+
+  subroutine report_solver(letter, state, last, n)
+  !Print which solver is used, only when that changes. Called on rank 0.
+    character(1), intent(in) :: letter
+    integer, intent(in)      :: state, n    !state: 1 GPU, 2 CPU (small basis), 3 CPU (memory)
+    integer, intent(inout)   :: last
+    if (state == last) return
+    last = state
+    select case (state)
+    case (1) ; write(*,'(1x,a,a,a,i0,a)') 'Method-',letter,' solve: GPU (K=',n,')'
+    case (2) ; write(*,'(1x,a,a,a,i0,a)') 'Method-',letter,' solve: CPU (K=',n,', too small to gain from the GPU)'
+    case (3) ; write(*,'(1x,a,a,a,i0,a)') 'Method-',letter,' solve: CPU (K=',n,', not enough free GPU memory)'
+    end select
+  end subroutine report_solver
+
+  logical function gpu_eig_active(n, spectrum)
+  !.true. if this method-G solve of size n goes to the GPU. Called on rank 0 only.
+  !spectrum (optional, .true.): the caller also prints the other eigenvalues, which
+  !the GPU solver does not compute, so only an explicit ECG_GPU_EIG=1 uses it there.
+    integer, intent(in) :: n
+    logical, intent(in), optional :: spectrum
+    logical, save :: fits = .false.
+    integer, save :: n_checked = -1, last = 0
+    integer :: state
+    gpu_eig_active = (eig_mode /= GPU_OFF) .and. ctx_ready
+    if (.not.gpu_eig_active) return
+    if (present(spectrum)) then
+      if (spectrum) then
+        gpu_eig_active = (eig_mode == GPU_ON)   !no report: the caller is in mid-line
+        return
+      endif
+    endif
+    state = 1
+    if (eig_mode == GPU_AUTO) then
+      if (n < EIG_MIN_K) then
+        state = 2
+      else
+        if (n /= n_checked) then
+          !two matrices and the cuSOLVER workspace
+          fits = memory_fits(96.0d0*real(n,8)**2, 32.0d0*real(eig_cap_n,8)**2)
+          n_checked = n
+        endif
+        if (.not.fits) state = 3
+      endif
+      gpu_eig_active = (state == 1)
+    endif
+    call report_solver('G', state, last, n)
   end function gpu_eig_active
 
   subroutine gpu_terms_changed()

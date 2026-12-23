@@ -145,9 +145,7 @@ overrides the machine's Makefile default GPU target:
 
 This creates `bin/nvhpc-25.9/release/RG_0S_N5_P8_netlib_gpu` and the analogous
 binaries for the other three codes. CUDA-enabled binaries use the CPU at runtime
-unless `ECG_GPU=1` selects GPU matrix assembly or `ECG_GPU_EIG=1` selects
-cuSOLVER for single-eigenpair method-G solves (`ECG_GPU_EIG=1` switches on
-`ECG_GPU` as well). Shabyt's V100 GPUs require
+unless `ECG_GPU=1` is set. Shabyt's V100 GPUs require
 `sm_70`, which NVHPC 25.9 supports; NVHPC 26.5 does not support `sm_70`.
 
 CUDA-enabled binaries require a visible CUDA device even with `ECG_GPU=0`:
@@ -155,61 +153,83 @@ mass and scaled-charge arrays use CUDA managed memory shared by the CPU and GPU
 matrix-element routines. Use a `gpu=no` build on machines without a CUDA device;
 gfortran builds retain ordinary host allocations.
 
-The run-time switches are environment variables that MPI process 0 reads at
-startup and passes to the others. A switch is on only when its value begins
-with `1`: `ECG_GPU=yes` or `ECG_GPU=true` leaves it off. The program reports
-the result at the top of its output:
+`ECG_GPU=1` is the only switch a calculation needs. It puts the matrix elements
+and their gradients on the GPU, and the program then chooses the eigensolver for
+each solve from the method given in `inout.txt`:
+
+| Method | GPU solver is used when | otherwise |
+|---|---|---|
+| `G` | the basis has at least 200 functions and the GPU has room for two matrices and the cuSOLVER workspace (about `48·K²` bytes) | LAPACK on MPI process 0 |
+| `I` (`RG_*` codes) | exactly one MPI process runs, the basis has at least 700 functions, and the GPU has room for three matrices (about `24·K²` bytes: 3.5 GB at `K = 12000`) | the CPU solver |
+| `Q` | never: there is no GPU version | the CPU solver |
+
+The method-`G` solve of `EXPC_VALS` stays on the CPU, because that step also
+prints the other eigenvalues, which the GPU solver does not compute.
+
+The GPU speeds up basis generation and optimization. The matrix elements of
+`EXPC_VALS`, `DENSITIES`, and `MOMT_DENS` are computed on the CPU, so with one MPI
+process these steps can take very long; run them as a separate CPU job with many
+MPI processes.
+
+The switches are environment variables that MPI process 0 reads at startup and
+passes to the others. `ECG_GPU` is on only when its value begins with `1`:
+`ECG_GPU=yes` or `ECG_GPU=true` leaves it off. The program reports the settings
+at the top of its output, and prints a line whenever the choice of solver changes:
 
 ```text
  ---------------- GPU backend ----------------
-   ME on GPU=T   batch=16384   determ=F
-   eig on GPU=F
-   method-I solve on GPU=T   check=F
+   ME on GPU=T   batch=16384
+   method-G solve on GPU=auto (K>=200)
+   method-I solve on GPU=auto (K>=700)   check=F
  ---------------------------------------------
  gpu_init: rank 0 (node-local 0) -> device 0 NVIDIA H100 80GB HBM3
+ ...
+ Method-I solve: GPU (K=8000)
 ```
 
 Each MPI process uses the GPU numbered (its rank among the processes on its
 node) modulo (the number of GPUs it sees), so with more processes than GPUs
 several processes share one GPU. Within one job, give each process its own
-GPU (`--gres=gpu:v100:2` with `--ntasks=2`, for example). `ECG_GPU_BATCH`
-(default 16384) is the largest number of basis-function pairs sent to the GPU
-in one call; lower it if the GPU runs out of memory while building the
-matrices. `ECG_GPU_EIG=1` pays off for bases larger
-than about 300 functions and has no effect on steps that use method `I` or `Q`.
+GPU (`--gres=gpu:v100:2` with `--ntasks=2`, for example).
 
-`ECG_GPU_LA=1` moves the method-`I` eigensolve (`GSEPIIS`: the LDLᵀ update of
-the factor and the inverse iterations) to the GPU as well, in `RG_0S`,
-`RG_1P`, `RG_2D`, and `RG_2P` with one MPI process (it is ignored, with a
-message, when more processes run). The device keeps copies of `H − λS`, `S`,
-and the factor (about `24·K²` bytes for basis size `K`: 3.5 GB at
-`K = 12000`), and only the rows that changed since the previous solve travel
-each evaluation. In method-`I` runs at large `K` this solve, not the matrix
-elements, dominates a GPU run that leaves it on one CPU core: on a V100 with
-`ECG_GPU=1 ECG_GPU_LA=1`, one optimized function of `OPT_CYCLE I` took 0.8 s
-for Li `K = 12000` and 2.5 s for Be `K = 10000`, against 11 s and 44 s with
-`ECG_GPU=1` alone and 4.4 s and 12 s with 32 MPI processes on one EPYC 7452.
-The results agree with the CPU solve to roundoff (relative energy difference
-below `1e-15` per solve). `ECG_GPU_LA_CHECK=1` is for testing: it repeats
-every solve on the host, verifies the device copies, and prints the
-differences (`GPU-LA CHECK` lines), which makes the run much slower.
+The remaining switches are for tuning and debugging:
+
+| Variable | Effect |
+|---|---|
+| `ECG_GPU_BATCH` | the largest number of basis-function pairs sent to the GPU in one call (default 16384); lower it if the GPU runs out of memory while building the matrices |
+| `ECG_GPU_EIG` | `0` keeps the method-`G` solve on the CPU, `1` forces it to the GPU (and switches on `ECG_GPU`) |
+| `ECG_GPU_LA` | `0` keeps the method-`I` solve on the CPU, `1` forces it to the GPU (one MPI process only; works without `ECG_GPU` too) |
+| `ECG_GPU_LA_CHECK` | `1` repeats every method-`I` GPU solve on the host, verifies the device copies, and prints the differences (`GPU-LA CHECK` lines); testing only, much slower |
+
+A forced solver skips the basis-size and memory checks, so the run stops if the
+GPU memory does not suffice.
+
+The method-`I` GPU solver does the LDLᵀ update of the factor and the inverse
+iterations on device copies of `H − λS`, `S`, and the factor, and only the rows
+that changed since the previous solve travel each evaluation. At large `K` this
+solve, not the matrix elements, dominates a GPU run that leaves it on one CPU
+core: on a V100, one optimized function of `OPT_CYCLE I` took 0.8 s for Li
+`K = 12000` and 2.5 s for Be `K = 10000`, against 11 s and 44 s with
+`ECG_GPU_LA=0` and 4.4 s and 12 s with 32 MPI processes on one EPYC 7452. The
+results agree with the CPU solve to roundoff (relative energy difference below
+`1e-15` per solve).
 
 `PG_0S` accepts `gpu=yes` too, with `ECG_GPU`, `ECG_GPU_EIG`, and
-`ECG_GPU_BATCH`; it has no `ECG_GPU_LA` (the program ignores it). Its GPU matrix elements
+`ECG_GPU_BATCH`; its method-`I` solve always runs on the CPU. Its GPU matrix elements
 agree with the CPU (the HD sample inputs reproduce the CPU energies; with
-`ECG_GPU=1` alone the basis-generation output is byte-identical), but for small
+`ECG_GPU=1 ECG_GPU_EIG=0` the basis-generation output is byte-identical), but for small
 systems they are slower than the CPU: `MatrixElementsOpt` sizes its work arrays
 by the run-time number of symmetry terms, which on the GPU become per-thread
 device heap allocations. `ECG_GPU_HEAP` sets that heap in bytes (default 1 GiB;
-CUDA's own default of 8 MB is far too small). `ECG_GPU_EIG=1` (cuSOLVER) is
-independent of this.
+CUDA's own default of 8 MB is far too small). The method-`G` solver (cuSOLVER)
+is independent of this.
 
 `CG_0S` accepts `gpu=yes` too, with `ECG_GPU`, `ECG_GPU_EIG`, and
-`ECG_GPU_BATCH`; it has no `ECG_GPU_LA` (the program ignores it). Its backend mirrors the
+`ECG_GPU_BATCH`; its method-`I` solve always runs on the CPU. Its backend mirrors the
 `RG_0S` one with complex arithmetic: the matrix elements and their gradients
 are complex, so the kernels accumulate real and imaginary parts separately, and
-`ECG_GPU_EIG=1` solves the complex Hermitian method-G problem with cuSOLVER's
-`Zhegvdx` instead of `Dsygvdx`.
+the complex Hermitian method-G problem goes to cuSOLVER's `Zhegvdx` instead of
+`Dsygvdx` (about `96·K²` bytes).
 
 `CUDA_ARCH` is the target GPU's compute capability in `sm_XX` form: compute
 capability 8.0 becomes `sm_80`, passed to nvfortran as `-gpu=cc80`. Find the
@@ -223,9 +243,9 @@ version must support that target. The Makefile variable `CUF_MAXREG`
 have produced wrong energies for 9-particle systems with NVHPC 25.9 without
 any error message.
 
-The sample inputs `gpu_basis_generation_C_1Se-01` (`ECG_GPU`, `ECG_GPU_LA`),
-`gpu_method_I_Li_2Se-01` (`ECG_GPU_LA`), and `gpu_method_G_Be_1Se-01`
-(`ECG_GPU_EIG`) in `RG_0S/sample_input` run in under a minute on one GPU and
+The sample inputs `gpu_basis_generation_C_1Se-01`, `gpu_method_I_Li_2Se-01`
+(GPU method-`I` solver), and `gpu_method_G_Be_1Se-01` (GPU method-`G` solver)
+in `RG_0S/sample_input` run in under a minute on one GPU and
 include reference Slurm scripts `job.sbatch`.
 
 Run GPU calculations inside a Slurm allocation. For Shabyt, a one-rank V100
@@ -241,8 +261,6 @@ job submitted from the directory containing `inout.txt` can use:
 
 module load NVHPC/25.9-CUDA-12.9.1
 export ECG_GPU=1
-# Optional for method G: export ECG_GPU_EIG=1
-# Optional for method I (one MPI process): export ECG_GPU_LA=1
 mpirun --bind-to none -np 1 /absolute/path/to/RG_0S_N5_P8_netlib_gpu
 ```
 
@@ -260,8 +278,6 @@ For Irgetas/H100, the corresponding request is:
 
 module load NVHPC/26.5-CUDA-13.2.0
 export ECG_GPU=1
-# Optional for method G: export ECG_GPU_EIG=1
-# Optional for method I (one MPI process): export ECG_GPU_LA=1
 mpirun --bind-to none -np 1 /absolute/path/to/RG_0S_N5_P8_netlib_gpu
 ```
 

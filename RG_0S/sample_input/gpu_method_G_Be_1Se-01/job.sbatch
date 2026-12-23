@@ -17,8 +17,7 @@
 
 module load NVHPC/25.9-CUDA-12.9.1   # the toolchain the binary was built with
 
-export ECG_GPU=1          # matrix elements and their gradients on the GPU
-export ECG_GPU_EIG=1      # method-G eigensolver on the GPU (cuSOLVER)
+export ECG_GPU=1          # matrix elements on the GPU; the program picks the solver
 export OMP_NUM_THREADS=1
 
 # --bind-to none: the Open MPI of NVHPC cannot bind processes inside a Slurm job

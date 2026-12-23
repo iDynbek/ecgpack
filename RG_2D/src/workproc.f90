@@ -2547,7 +2547,7 @@ contains
       enddo
       if (Glob_ProcID==0) then
 #ifdef USE_CUDA
-        if (gpu_eig_active()) then
+        if (gpu_eig_active(Nmax)) then
           call gpu_dsygvx(0,Nmax,Glob_H,Glob_HSLeadDim,Glob_S,Glob_HSLeadDim, &
                           Glob_WhichEigenvalue,EVs(1),Z,ErrorCode)
         else
@@ -2619,7 +2619,7 @@ contains
       enddo
       if (Glob_ProcID==0) then
 #ifdef USE_CUDA
-        if (gpu_eig_active()) then
+        if (gpu_eig_active(Nmax)) then
           call gpu_dsygvx(1,Nmax,Glob_H,Glob_HSLeadDim,Glob_S,Glob_HSLeadDim, &
                           Glob_WhichEigenvalue,EVs(1),Glob_c,ErrorCode)
         else
@@ -2723,7 +2723,7 @@ contains
 
       if (Glob_ProcID==0) then
 #ifdef USE_CUDA
-        if (gpu_eig_active()) then
+        if (gpu_eig_active(nfa)) then
           call gpu_dsygvx(1,nfa,Glob_H,Glob_HSLeadDim,Glob_S,Glob_HSLeadDim, &
                           Glob_WhichEigenvalue,EVs(1),Glob_c,ErrorCode)
         else
@@ -2777,8 +2777,8 @@ contains
   end subroutine EnergyGB
 
   subroutine LAInvalidate()
-!Forget what the GPU mirror of Glob_H/Glob_S/Glob_invD holds (CUDA builds,
-!ECG_GPU_LA=1); the next SolveGSEPIIS re-uploads it in full. No-op otherwise.
+!Forget what the GPU mirror of Glob_H/Glob_S/Glob_invD holds (CUDA builds);
+!the next GPU solve re-uploads it in full.
 #ifdef USE_CUDA
     call gpu_la_invalidate()
 #endif
@@ -2787,8 +2787,8 @@ contains
   subroutine SolveGSEPIIS(k,n,M,nM,invD,B,nB,apprlambda,v,w,Tol, &
                           lambda,x,RelAcc,MaxIter,SpecifNorm,NumIter,ErrorCode)
 !Dispatcher for the method-I eigensolver. Same arguments and results as
-!GSEPIIS (linalg.f90), which it calls on the host. In CUDA builds run with
-!ECG_GPU_LA=1 (one MPI process) gpu_gsepiis (gpu_backend.f90) does the same
+!GSEPIIS (linalg.f90), which it calls on the host. In CUDA builds, when
+!gpu_la_active says so, gpu_gsepiis (gpu_backend.f90) does the same
 !work on a GPU mirror of M, B and invD instead. ECG_GPU_LA_CHECK=1 also runs
 !the host GSEPIIS on copies and reports the difference: testing only, it
 !costs a host solve and an O(n^2) copy per call.
@@ -2796,7 +2796,7 @@ contains
     real(wp)    M(nM,n),invD(n),B(nB,n),v(n),w(n),x(n)
     real(wp)    apprlambda,Tol,lambda,RelAcc
 #ifdef USE_CUDA
-    if (gpu_la_active()) then
+    if (gpu_la_active(n,nM)) then
       if (gpu_la_check()) then
         call SolveGSEPIISChecked(k,n,M,nM,invD,B,nB,apprlambda,v,w,Tol, &
                                  lambda,x,RelAcc,MaxIter,SpecifNorm,NumIter,ErrorCode)
@@ -2806,6 +2806,7 @@ contains
       endif
       return
     endif
+    call gpu_la_invalidate()   !this host solve changes M and invD: any GPU mirror is stale
 #endif
     call GSEPIIS(k,n,M,nM,invD,B,nB,apprlambda,v,w,Tol, &
                  lambda,x,RelAcc,MaxIter,SpecifNorm,NumIter,ErrorCode)
@@ -13486,7 +13487,7 @@ contains
       if (Glob_ProcID==0) then
         write(*,'(1x,a29)',advance='no') 'Solving eigenvalue problem...'
 #ifdef USE_CUDA
-        if (gpu_eig_active()) then
+        if (gpu_eig_active(cbs, .true.)) then
           call gpu_dsygvx(1,cbs,Glob_H,Glob_HSLeadDim,Glob_S,Glob_HSLeadDim, &
                           Glob_WhichEigenvalue,Evalue,Glob_c,ErrorCode)
           NumOfEigvalsFound=0  ! Only the selected eigenpair was requested.

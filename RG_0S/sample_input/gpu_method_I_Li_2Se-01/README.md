@@ -4,12 +4,9 @@ Sample file `inout.txt` in this directory shows the method-`I` eigensolver on on
 
 Method `I` updates the solution of the generalized eigenvalue problem by inverse iteration at $\mathcal{O}(K^2)$ cost per energy evaluation (see `doc/input_file_format.md`). For an atom with few electrons and a large basis, such as this one, the matrix elements are cheap and this update takes most of the time, so the GPU pays off only if it runs the solver too.
 
-The script `job.sbatch` is a reference Slurm script for Shabyt (V100), with the changes for Irgetas (H100) in its header. It runs one MPI process with the runtime switches
+The script `job.sbatch` is a reference Slurm script for Shabyt (V100), with the changes for Irgetas (H100) in its header. It runs one MPI process with `ECG_GPU=1`, which puts the matrix elements and their gradients on the GPU and lets the program choose the solver.
 
-- `ECG_GPU=1`: matrix elements and their gradients on the GPU,
-- `ECG_GPU_LA=1`: the method-`I` eigensolver on the GPU as well.
-
-`ECG_GPU_LA=1` works with exactly one MPI process; with more processes the program ignores it and prints `ECG_GPU_LA ignored: it needs exactly 1 MPI process`. The GPU keeps copies of $H-\lambda S$, $S$, and the factorization, about $24K^2$ bytes (96 MB here, 3.5 GB for $K=12000$). At the top of `output.txt` the program reports `method-I solve on GPU=T`.
+The method-`I` solver runs on the GPU when there is exactly one MPI process, the basis has at least 700 functions, and the GPU has enough memory; otherwise it stays on the CPU. The GPU keeps copies of $H-\lambda S$, $S$, and the factorization, about $24K^2$ bytes (96 MB here, 3.5 GB for $K=12000$). The program prints `Method-I solve: GPU (K=2000)` in `output.txt`.
 
 Build the 4-particle GPU binary as described in `../gpu_basis_generation_C_1Se-01/README.md`, with `nparticles=4`. Then copy `inout.txt` and `job.sbatch` into a job directory such as `jobs/gpu_Li_2Se/` and run `sbatch job.sbatch` there.
 

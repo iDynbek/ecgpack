@@ -2341,7 +2341,7 @@ contains
       enddo
       if (Glob_ProcID==0) then
 #ifdef USE_CUDA
-        if (gpu_eig_active()) then
+        if (gpu_eig_active(Nmax)) then
           call gpu_zhegvx(0,Nmax,Glob_H,Glob_HSLeadDim,Glob_S,Glob_HSLeadDim, &
                           Glob_WhichEigenvalue,EVs(1),Z,ErrorCode)
         else
@@ -2413,7 +2413,7 @@ contains
       enddo
       if (Glob_ProcID==0) then
 #ifdef USE_CUDA
-        if (gpu_eig_active()) then
+        if (gpu_eig_active(Nmax)) then
           call gpu_zhegvx(1,Nmax,Glob_H,Glob_HSLeadDim,Glob_S,Glob_HSLeadDim, &
                           Glob_WhichEigenvalue,EVs(1),Glob_c,ErrorCode)
         else
@@ -2516,7 +2516,7 @@ contains
 
       if (Glob_ProcID==0) then
 #ifdef USE_CUDA
-        if (gpu_eig_active()) then
+        if (gpu_eig_active(nfa)) then
           call gpu_zhegvx(1,nfa,Glob_H,Glob_HSLeadDim,Glob_S,Glob_HSLeadDim, &
                           Glob_WhichEigenvalue,EVs(1),Glob_c,ErrorCode)
         else
@@ -12716,7 +12716,7 @@ AreMomDensNeeded   = .false.
       if (Glob_ProcID==0) then
         write(*,'(1x,a29)',advance='no') 'Solving eigenvalue problem...'
 #ifdef USE_CUDA
-        if (gpu_eig_active()) then
+        if (gpu_eig_active(cbs, .true.)) then
           call gpu_zhegvx(1,cbs,Glob_H,Glob_HSLeadDim,Glob_S,Glob_HSLeadDim, &
                           Glob_WhichEigenvalue,Evalue,Glob_c,ErrorCode)
           NumOfEigvalsFound=0  ! Only the selected eigenpair was requested.
